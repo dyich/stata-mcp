@@ -62,6 +62,9 @@ TOOLS = {
 }
 
 
+# Discovery handling adapted from dyich/colab-mcp-plus, copyright 2026 Google Inc.
+# Modified for Stata MCP to supply defaults only for versionless discovery.
+# Licensed under Apache-2.0. See notices/colab-mcp-plus.txt.
 class Requests(ObjectReceiveStream):
     """Accommodate clients whose first message is discovery without a version."""
 

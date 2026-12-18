@@ -7,6 +7,7 @@ name = "stata-mcp"
 version = "0.1.0"
 description = "Local, on-demand Stata sessions over MCP stdio"
 readme = "README.md"
+license-files = ["notices/*.txt"]
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.3.0,<3",

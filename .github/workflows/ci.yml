@@ -31,3 +31,12 @@ jobs:
         run: stata-mcp --help
       - name: Test stdio, worker isolation and cleanup with a simulated Stata runtime
         run: python -m pytest -q
+      - name: Verify the documented uv launcher
+        if: matrix.python == '3.13'
+        env:
+          UV_TOOL_DIR: ${{ runner.temp }}/tools
+          UV_TOOL_BIN_DIR: ${{ runner.temp }}/tool-bin
+        run: |
+          python -m pip install "uv>=0.9,<1"
+          uv tool install --python 3.13 .
+          python -c "import os, pathlib, subprocess; exe = 'stata-mcp.exe' if os.name == 'nt' else 'stata-mcp'; subprocess.run([pathlib.Path(os.environ['UV_TOOL_BIN_DIR']) / exe, '--version'], check=True)"
