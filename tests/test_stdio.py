@@ -4,8 +4,11 @@ import asyncio
 import json
 import os
 import sys
+from pathlib import Path
+from shutil import copytree
 from contextlib import asynccontextmanager
 
+import psutil
 import pytest
 
 pytestmark = pytest.mark.asyncio
@@ -109,3 +112,128 @@ async def test_missing_installation(tmp_path):
         message = await client.call("stata_run_selection", selection="display 42", error=True)
         assert "startup failed" in message
         assert await client.call("stata_session") == "{}"
+
+
+@pytest.fixture
+def install(tmp_path):
+    root = tmp_path / "模拟 Stata"
+    package = root / "utilities" / "pystata"
+    copytree(Path(__file__).parent / "fake", package)
+    (package / "__init__.py").touch()
+    return root
+
+
+def simulation(root, *args, **options):
+    return launch("--stata-path", str(root), "--edition", "se", *args, **options)
+
+
+async def wait_for_exit(pid):
+    for _ in range(100):
+        if not psutil.pid_exists(pid):
+            return
+        if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+            return
+        await asyncio.sleep(0.05)
+    pytest.fail(f"Worker {pid} survived its parent")
+
+
+async def busy_pid(root):
+    for _ in range(200):
+        if (root / "busy").exists():
+            pid = (root / "busy").read_text(encoding="ascii")
+            if pid:
+                return int(pid)
+        await asyncio.sleep(0.05)
+    pytest.fail("The test command did not start")
+
+
+async def test_lazy_sessions_and_normal_shutdown(install):
+    async with simulation(install, "--max-sessions", "2") as c:
+        await c.rpc("tools/list")
+        assert await c.call("stata_session") == "{}"
+        assert not (install / "started").exists()
+        run = "stata_run_selection"
+        assert await c.call(run, selection="store 甲", session_id="A") == "甲"
+        assert await c.call(run, selection="get", session_id="B") == "empty"
+        assert await c.call(run, selection="get", session_id="A") == "甲"
+        assert (install / "started").read_text().splitlines() == ["se", "se"]
+        assert "limit" in await c.call(run, selection="get", session_id="C", error=True)
+        states = json.loads(await c.call("stata_session"))
+        assert states == {"A": "ready", "B": "ready"}
+        pid = int(await c.call(run, selection="pid", session_id="A"))
+        await c.call("stata_session", action="destroy", session_id="A")
+        await wait_for_exit(pid)
+        assert await c.call(run, selection="get", session_id="A") == "empty"
+        left = int(await c.call(run, selection="pid", session_id="A"))
+        right = int(await c.call(run, selection="pid", session_id="B"))
+        assert left != right
+    await wait_for_exit(left)
+    await wait_for_exit(right)
+
+
+async def test_original_file_paths_and_long_selections(install, tmp_path):
+    folder = tmp_path / "含有 空格"
+    folder.mkdir()
+    script = folder / "统计 结果.do"
+    original = 'display "你好" ///\n    + "!"\nlog close _all\n'
+    script.write_bytes(original.encode())
+    async with simulation(install) as c:
+        assert "existing .do" in await c.call(
+            "stata_run_file", file_path="absent.do", error=True
+        )
+        assert not (install / "started").exists()
+        output = await c.call("stata_run_file", file_path=str(script))
+        assert output == "do " + original.strip()
+        assert Path(await c.call("stata_run_selection", selection="cwd")) == folder
+        path = await c.call("stata_run_selection", selection="cwd", working_dir=str(tmp_path))
+        assert Path(path) == tmp_path
+        assert await c.call(
+            "stata_run_file", file_path=script.name, working_dir=str(folder)
+        ) == output
+        text = ("0123456789\n" * 20000) + "done"
+        short = await c.call("stata_run_selection", selection=text)
+        assert short.startswith("include 0123") and short.endswith("done")
+        assert "[output shortened]" in short
+        assert script.read_bytes() == original.encode()
+        assert list(folder.iterdir()) == [script]
+
+
+async def test_logs_and_error_recovery(install, tmp_path):
+    logs = tmp_path / "日志 space"
+    run = "stata_run_selection"
+    async with simulation(install, "--log-dir", str(logs), "--max-chars", "256") as c:
+        text = await c.call(run, selection="length")
+        assert text.startswith("begin") and "[output shortened]" in text and "end\n" in text
+        full = Path(text.split("Output file: ")[-1])
+        assert full.parent == logs and full.read_text(encoding="utf-8").count("测") == 50000
+        message = await c.call(run, error=True, selection="bad")
+        assert "before error" in message and "r(111)" in message
+        assert (await c.call(run, selection="get")).startswith("empty")
+        assert len(list(logs.glob("*.log"))) == 3
+        assert (install / "started").read_text().splitlines() == ["se"]
+
+
+@pytest.mark.parametrize("code,reason", [("slow", "Timed out"), ("crash", "unexpectedly")])
+async def test_timeout_or_crash_does_not_replay(install, code, reason):
+    async with simulation(install) as c:
+        run = "stata_run_selection"
+        await c.call(run, selection="store keep", session_id="other")
+        pid = int(await c.call(run, selection="pid"))
+        message = await c.call(run, selection=code, error=True, timeout=2)
+        assert reason in message
+        await wait_for_exit(pid)
+        assert json.loads(await c.call("stata_session")) == {"other": "ready"}
+        assert await c.call(run, selection="get", session_id="other") == "keep"
+        assert (install / "started").read_text().splitlines() == ["se", "se"]
+        assert await c.call(run, selection="get") == "empty"
+
+
+async def test_forced_shutdown_while_busy(install):
+    async with simulation(install, console=False) as c:
+        await c.send("tools/call", {
+            "name": "stata_run_selection", "arguments": {"selection": "slow"},
+        })
+        pid = await busy_pid(install)
+        c.process.kill()
+        await asyncio.wait_for(c.process.wait(), 8)
+        await wait_for_exit(pid)
