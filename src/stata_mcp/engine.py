@@ -85,7 +85,7 @@ def _execute(config, stata, job, scratch, logs, limit):
             error = str(exc) or type(exc).__name__
         finally:
             config.close_output_file()
-        text = _output(output, limit).strip()
+        text = _output(output, limit).replace("\r\n", "\n").strip()
         if error and error not in text:
             text = (text + "\n" + error[-limit:]).strip()
         if logs:

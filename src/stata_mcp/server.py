@@ -8,6 +8,7 @@ from pathlib import Path
 
 import mcp_types as types
 from anyio.abc import ObjectReceiveStream
+from jsonschema import Draft202012Validator
 from mcp import MCPError, stdio_server
 from mcp.server.lowlevel.server import Server
 
@@ -100,6 +101,14 @@ async def serve(options):
         if params.name not in TOOLS:
             raise MCPError(code=types.INVALID_PARAMS, message="Unknown tool")
         args = params.arguments or {}
+        schema = TOOLS[params.name].input_schema
+        problem = next(Draft202012Validator(schema).iter_errors(args), None)
+        if problem:
+            key = next(iter(problem.path), "arguments")
+            return types.CallToolResult(
+                content=[types.TextContent(text=f"Invalid {key}. Check the {params.name} tool schema.")],
+                is_error=True,
+            )
         try:
             if params.name == "stata_session":
                 text, failed = sessions.manage(args), False
@@ -127,6 +136,7 @@ async def serve(options):
 
 def main():
     parser = argparse.ArgumentParser(description="Serve local Stata sessions over MCP stdio.")
+    parser.add_argument("--version", action="version", version="%(prog)s " + version("stata-mcp"))
     parser.add_argument("--stata-path", type=Path, default=os.getenv("STATA_PATH"),
                         help="Stata installation directory containing utilities/pystata")
     parser.add_argument("--edition", choices=["mp", "se", "be"],

@@ -8,7 +8,12 @@ version = "0.1.0"
 description = "Local, on-demand Stata sessions over MCP stdio"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["mcp>=2.3.0,<3", "mcp-types>=2.3.0,<3", "anyio>=4.5,<5"]
+dependencies = [
+    "mcp>=2.3.0,<3",
+    "mcp-types>=2.3.0,<3",
+    "anyio>=4.5,<5",
+    "jsonschema>=4.20,<5",
+]
 
 [project.optional-dependencies]
 test = ["pytest>=8.4,<10", "pytest-asyncio>=1.2,<2", "psutil>=6,<9"]
@@ -25,3 +30,4 @@ packages = ["src/stata_mcp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"

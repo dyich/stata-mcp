@@ -237,3 +237,62 @@ async def test_forced_shutdown_while_busy(install):
         c.process.kill()
         await asyncio.wait_for(c.process.wait(), 8)
         await wait_for_exit(pid)
+
+
+async def test_invalid_tool_arguments_start_nothing(install):
+    async with simulation(install) as client:
+        for args in ({"selection": "get", "timeout": -1},
+                     {"file_path": "other.do", "selection": "bad"},
+                     {"session_id": "demo"}):
+            await client.call("stata_run_selection", error=True, **args)
+        assert not (install / "started").exists()
+
+
+async def test_active_session_guard_and_cancellation(install):
+    async with simulation(install) as c:
+        run = "stata_run_selection"
+        seq = await c.send("tools/call", {"name": run, "arguments": {"selection": "slow"}})
+        pid = await busy_pid(install)
+        assert "busy" in await c.call(run, selection="get", error=True)
+        assert await c.call(run, selection="store kept", session_id="second") == "kept"
+        await c.send("notifications/cancelled", {"requestId": seq}, notification=True)
+        await wait_for_exit(pid)
+        assert await c.call(run, selection="get", session_id="second") == "kept"
+        assert await c.call(run, selection="get") == "empty"
+
+
+async def test_disconnect_during_command(install):
+    async with simulation(install) as c:
+        await c.send("tools/call", {
+            "name": "stata_run_selection", "arguments": {"selection": "slow"},
+        })
+        pid = await busy_pid(install)
+    await wait_for_exit(pid)
+
+
+@pytest.mark.skipif(not os.getenv("STATA_MCP_TEST_ROOT"), reason="Requires a local Stata license")
+async def test_live_stata(tmp_path):
+    """Explicit opt-in only. Use a new Stata process and synthetic data."""
+    work = tmp_path / "测试 folder"
+    work.mkdir()
+    script = work / "分析.do"
+    script.write_text(
+        'assert _N == 3\nassert x == _n\n'
+        'display "log-marker-" 6 * 7\n'
+        'log close smoke\n'
+        'generate y = x^2\nscatter y x\ngraph export "result.png"\n',
+        encoding="utf-8",
+    )
+    async with launch("--stata-path", os.environ["STATA_MCP_TEST_ROOT"],
+                      "--edition", os.getenv("STATA_EDITION", "mp")) as c:
+        text = await c.call(
+            "stata_run_selection", working_dir=str(work),
+            selection='clear\nset obs 3\ngenerate x = _n\nlog using "session.log", text name(smoke)\ndisplay 6 * 7',
+        )
+        assert "42" in text
+        await c.call("stata_run_file", file_path=str(script))
+        assert "log-marker-42" in (work / "session.log").read_text(encoding="utf-8")
+        assert (work / "result.png").read_bytes().startswith(b"\x89PNG")
+        assert "r(111)" in await c.call(
+            "stata_run_selection", selection="summarize absent_variable", error=True
+        )
