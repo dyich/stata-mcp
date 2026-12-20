@@ -48,7 +48,10 @@ class Client:
     async def call(self, tool, *, error=False, **args):
         response = await self.rpc("tools/call", {"name": tool, "arguments": args})
         assert response.get("isError", False) == error, response
-        return response["content"][0]["text"]
+        text = response["content"][0]["text"]
+        if tool != "stata_session" and (not error or "structuredContent" in response):
+            assert response["structuredContent"]["output"] == text
+        return text
 
 
 @asynccontextmanager
@@ -283,6 +286,8 @@ async def test_environment_and_metadata(install, tmp_path):
             "arguments": {"selection": "length", "session_id": "研究 1"},
         })
         info = result["structuredContent"]
+        assert info["output"] == result["content"][0]["text"]
+        assert "[output shortened]" in info["output"]
         assert info["truncated"] and info["duration_ms"] >= 0
         assert info["session_id"] == "研究 1" and Path(info["output_file"]).is_file()
         assert (install / "started").read_text().strip() == "mp"

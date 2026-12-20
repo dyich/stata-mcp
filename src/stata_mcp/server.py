@@ -146,7 +146,10 @@ async def serve(options):
                 started = monotonic()
                 result = await sessions.run(args)
                 text, failed = result["text"], result["error"]
+                # Some clients show only structuredContent when both formats exist.
+                # Mirror the same bounded preview, including any Stata error.
                 details = {
+                    "output": text,
                     "session_id": args.get("session_id", "default"),
                     "duration_ms": round((monotonic() - started) * 1000),
                     **result.get("details", {}),
