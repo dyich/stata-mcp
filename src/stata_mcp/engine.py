@@ -6,6 +6,8 @@ import os
 import sys
 import tempfile
 import threading
+from contextlib import suppress
+from datetime import datetime
 from multiprocessing.connection import wait
 from pathlib import Path
 from uuid import uuid4
@@ -47,33 +49,33 @@ def _load(root, edition, scratch):
 def _quoted(path):
     # Reject names that could terminate the literal or trigger Stata macro expansion.
     value = path.as_posix()
-    if any(ch in value for ch in ('"', "\r", "\n", "$", chr(96))):
-        raise ValueError(f"Unsupported quote, newline or macro character in path: {path}")
+    if any(ch in value for ch in ('"', "\r", "\n", "$", chr(96), "\\")):
+        raise ValueError(f"Unsupported quote, newline, backslash or macro character in path: {path}")
     return f'"{value}"'
 
 
 def _output(path, limit):
     # Bound reads even for very long regressions. Retain the final return code.
     if not path.is_file():
-        return ""
+        return "", False
     with path.open("rb") as stream:
-        head = stream.read(limit * 4)
+        body = stream.read(limit * 4).decode("utf-8", "replace").replace("\r\n", "\n")
         if not stream.read(1):
-            body = head.decode("utf-8", "replace")
             if len(body) <= limit:
-                return body
+                return body, False
             tail = body
         else:
             stream.seek(-limit * 4, 2)
-            tail = stream.read().decode("utf-8", "replace")
-            body = head.decode("utf-8", "replace")
+            tail = stream.read(limit * 4).decode("utf-8", "replace").replace("\r\n", "\n")
     half = limit // 2
-    return body[:half] + "\n[output shortened]\n" + tail[-half:]
+    return body[:half] + "\n[output shortened]\n" + tail[-(limit - half):], True
 
 
 def _execute(config, stata, job, scratch, logs, limit):
-    source = scratch / "selection.do"
-    output = logs / f"{uuid4().hex}.log" if logs else scratch / "output.txt"
+    key = uuid4().hex
+    source = scratch / f"{key}.do"
+    output = (logs / f"{datetime.now():%Y%m%d_%H%M%S_%f}_{key}.log"
+              if logs else scratch / f"{key}.txt")
     error = ""
     try:
         # PyStata's output stream is independent of Stata's named log handles.
@@ -85,23 +87,31 @@ def _execute(config, stata, job, scratch, logs, limit):
                 command = "do " + _quoted(Path(job["file"]))
             else:
                 # Include preserves the session's macro scope and supports long input.
-                source.write_text(job["code"] + "\n", encoding="utf-8", newline="\n")
+                code = job["code"].replace("\r\n", "\n").replace("\r", "\n")
+                source.write_text(code + "\n", encoding="utf-8", newline="\n")
                 command = "include " + _quoted(source)
             stata.run(command, echo=False, inline=False)
         except Exception as exc:
             error = str(exc) or type(exc).__name__
         finally:
             config.close_output_file()
-        text = _output(output, limit).replace("\r\n", "\n").strip()
+        text, truncated = _output(output, limit)
+        text = text.strip()
+        error = error.replace("\r\n", "\n")
         if error and error not in text:
+            truncated |= len(error) > limit
             text = (text + "\n" + error[-limit:]).strip()
+        details = {"truncated": truncated}
         if logs:
             text += f"\nOutput file: {output}"
-        return {"text": text or "Stata completed.", "error": bool(error)}
+            details["output_file"] = str(output)
+        return {"text": text or "Stata completed.", "error": bool(error), "details": details}
     finally:
-        source.unlink(missing_ok=True)
-        if not logs:
-            output.unlink(missing_ok=True)
+        # A transient Windows file lock must not turn success into a retry.
+        # Session shutdown will also try to remove the entire scratch directory.
+        for path in ([source] if logs else [source, output]):
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
 
 
 def worker(pipe, root, edition, scratch, logs, limit):

@@ -4,9 +4,9 @@ import asyncio
 import json
 import os
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from shutil import copytree
-from contextlib import asynccontextmanager
 
 import psutil
 import pytest
@@ -52,9 +52,10 @@ class Client:
 
 
 @asynccontextmanager
-async def launch(*args, protocol="2025-11-25", console=False):
+async def launch(*args, protocol="2025-11-25", console=False, environment=None):
     command = ["stata-mcp"] if console else [sys.executable, "-P", "-m", "stata_mcp"]
     env = {k: v for k, v in os.environ.items() if k not in {"STATA_PATH", "STATA_EDITION"}}
+    env.update(environment or {})
     proc = await asyncio.create_subprocess_exec(
         *command, *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         env=env, limit=2**20,
@@ -251,10 +252,59 @@ async def test_forced_shutdown_while_busy(install):
 async def test_invalid_tool_arguments_start_nothing(install):
     async with simulation(install) as client:
         for args in ({"selection": "get", "timeout": -1},
+                     {"selection": "get", "timeout": 86401},
+                     {"selection": "get", "session_id": "  "},
+                     {"selection": "get", "session_id": "name\n"},
                      {"file_path": "other.do", "selection": "bad"},
                      {"session_id": "demo"}):
             await client.call("stata_run_selection", error=True, **args)
+        folder = install / "price$"
+        folder.mkdir()
+        file = folder / "input.do"
+        file.touch()
+        for name, kwargs in (("stata_run_file", {"file_path": str(file)}),
+                             ("stata_run_selection", {"selection": "get", "working_dir": str(folder)})):
+            assert "macro" in await client.call(name, error=True, **kwargs)
         assert not (install / "started").exists()
+
+
+async def test_environment_and_metadata(install, tmp_path):
+    async with launch(environment={"STATA_PATH": "", "STATA_EDITION": ""}) as client:
+        assert "Set --stata-path" in await client.call(
+            "stata_run_selection", selection="get", error=True
+        )
+        await client.send("tools/list", {"cursor": "bogus"})
+        response = json.loads(await asyncio.wait_for(client.process.stdout.readline(), 5))
+        assert response["error"]["code"] == -32602
+    env = {"STATA_PATH": str(install), "STATA_EDITION": " MP "}
+    async with launch("--log-dir", str(tmp_path), environment=env) as client:
+        result = await client.rpc("tools/call", {
+            "name": "stata_run_selection",
+            "arguments": {"selection": "length", "session_id": "研究 1"},
+        })
+        info = result["structuredContent"]
+        assert info["truncated"] and info["duration_ms"] >= 0
+        assert info["session_id"] == "研究 1" and Path(info["output_file"]).is_file()
+        assert (install / "started").read_text().strip() == "mp"
+
+
+async def test_destroy_while_receiving(install):
+    async with simulation(install) as c:
+        run = "stata_run_selection"
+        await c.call(run, selection="store kept", session_id="other")
+        job = await c.send("tools/call", {"name": run, "arguments": {"selection": "slow"}})
+        pid = await busy_pid(install)
+        drop = await c.send("tools/call", {
+            "name": "stata_session", "arguments": {"action": "destroy", "session_id": "default"},
+        })
+        ping = await c.send("ping")
+        messages = [await c.read() for _ in range(3)]
+        results = {message["id"]: message["result"] for message in messages}
+        assert results[job]["isError"] and not results[drop].get("isError")
+        assert ping in results
+        await wait_for_exit(pid)
+        assert await c.call(run, selection="get", session_id="other") == "kept"
+        assert await c.call(run, selection="get") == "empty"
 
 
 async def test_active_session_guard_and_cancellation(install):

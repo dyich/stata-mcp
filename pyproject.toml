@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "stata-mcp"
-version = "0.2.1"
+version = "0.3.0"
 description = "Local, on-demand Stata sessions over MCP stdio"
 readme = "README.md"
 license-files = ["notices/*.txt"]
@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8.4,<10", "pytest-asyncio>=1.2,<2", "psutil>=6,<9"]
+test = ["pytest>=8.4,<10", "pytest-asyncio>=1.2,<2", "psutil>=6,<9", "ruff>=0.14,<1"]
 
 [project.scripts]
 stata-mcp = "stata_mcp.server:main"
@@ -28,6 +28,9 @@ Issues = "https://github.com/dyich/stata-mcp/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/stata_mcp"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
