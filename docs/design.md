@@ -8,6 +8,8 @@ Point the client at the Python executable that owns your packages and pass `-P -
 
 The simulated worker reports its executable, environment prefix and the location of an imported package to the test client. The live test also runs Python inside Stata. Use `python -P -m stata_mcp --version` to check the launcher without starting Stata.
 
+When available, the worker turns off PyStata's streaming display for that process. Its polling thread can temporarily redirect Python's standard output while a command runs. The MCP client receives the captured output when the command finishes. Stata's saved settings and named logs are unchanged.
+
 ### Why these decisions matter
 
 | Report from the editor extension | Behavior in this project | Where to check |

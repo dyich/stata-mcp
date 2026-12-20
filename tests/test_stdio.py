@@ -299,10 +299,12 @@ async def test_live_stata(tmp_path):
             selection='clear\nset obs 3\ngenerate x = _n\nlog using "session.log", text name(smoke)\ndisplay 6 * 7',
         )
         assert "42" in text
-        executable = await c.call(
-            "stata_run_selection", selection="python: import sys; print(sys.executable)"
-        )
-        assert sys.executable in executable
+        # Streaming can lose individual prints, especially on repeated calls.
+        for _ in range(3):
+            executable = await c.call(
+                "stata_run_selection", selection="python: import sys; print(sys.executable)"
+            )
+            assert sys.executable in executable
         await c.call("stata_run_file", file_path=str(script))
         assert "log-marker-42" in (work / "session.log").read_text(encoding="utf-8")
         assert (work / "result.png").read_bytes().startswith(b"\x89PNG")

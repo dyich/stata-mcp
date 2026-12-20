@@ -4,6 +4,7 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[2]
 stream = None
+streaming = True
 
 
 def init(edition, splash):
@@ -14,8 +15,15 @@ def init(edition, splash):
         file.write(edition + "\n")
 
 
+def set_streaming_output(flag, perm=False):
+    global streaming
+    assert not perm
+    streaming = flag != "off"
+
+
 def set_output_file(path, replace):
     global stream
+    assert not streaming
     assert not replace
     stream = open(path, "x", encoding="utf-8")
 

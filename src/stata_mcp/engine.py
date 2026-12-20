@@ -32,6 +32,13 @@ def _load(root, edition, scratch):
     from pystata import config
 
     config.init(edition, splash=False)
+    # PyStata's streaming thread temporarily swaps sys.stdout while polling.
+    # That can drop Python prints. We return the captured result after execution.
+    set_streaming = getattr(config, "set_streaming_output", None)
+    if set_streaming is None:
+        set_streaming = getattr(config, "set_streaming_output_mode", None)
+    if set_streaming is not None:
+        set_streaming("off")
     from pystata import stata
 
     return config, stata
