@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import os
+import sys
 from importlib.metadata import version
 from pathlib import Path
 
@@ -139,7 +140,10 @@ async def serve(options):
 
 def main():
     parser = argparse.ArgumentParser(description="Serve local Stata sessions over MCP stdio.")
-    parser.add_argument("--version", action="version", version="%(prog)s " + version("stata-mcp"))
+    parser.add_argument(
+        "--version", action="version",
+        version=f"stata-mcp {version('stata-mcp')} (Python {sys.version.split()[0]} at {sys.executable})",
+    )
     parser.add_argument("--stata-path", type=Path, default=os.getenv("STATA_PATH"),
                         help="Stata installation directory containing utilities/pystata")
     parser.add_argument("--edition", choices=["mp", "se", "be"],

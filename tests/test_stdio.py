@@ -1,4 +1,4 @@
-"""Protocol tests run the installed CLI in a clean process."""
+"""Protocol tests run the installed package with the selected Python."""
 
 import asyncio
 import json
@@ -52,8 +52,8 @@ class Client:
 
 
 @asynccontextmanager
-async def launch(*args, protocol="2025-11-25", console=True):
-    command = ["stata-mcp"] if console else [sys.executable, "-I", "-m", "stata_mcp"]
+async def launch(*args, protocol="2025-11-25", console=False):
+    command = ["stata-mcp"] if console else [sys.executable, "-P", "-m", "stata_mcp"]
     env = {k: v for k, v in os.environ.items() if k not in {"STATA_PATH", "STATA_EDITION"}}
     proc = await asyncio.create_subprocess_exec(
         *command, *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -84,7 +84,7 @@ async def launch(*args, protocol="2025-11-25", console=True):
 
 @pytest.mark.parametrize("protocol", ["2025-03-26", "2025-06-18", "2025-11-25"])
 async def test_installed_command_without_stata(protocol):
-    async with launch(protocol=protocol) as client:
+    async with launch(protocol=protocol, console=True) as client:
         response = await client.rpc("tools/list")
         schema = {tool["name"]: tool["inputSchema"] for tool in response["tools"]}
         assert set(schema) == TOOLS
@@ -127,11 +127,20 @@ def simulation(root, *args, **options):
     return launch("--stata-path", str(root), "--edition", "se", *args, **options)
 
 
+async def test_worker_shares_selected_python_and_packages(install):
+    import jsonschema
+
+    async with simulation(install) as client:
+        paths = await client.call("stata_run_selection", selection="python")
+        assert paths.splitlines() == [sys.executable, sys.prefix, jsonschema.__file__]
+
+
 async def wait_for_exit(pid):
     for _ in range(100):
-        if not psutil.pid_exists(pid):
-            return
-        if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+        try:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                return
+        except psutil.NoSuchProcess:
             return
         await asyncio.sleep(0.05)
     pytest.fail(f"Worker {pid} survived its parent")
@@ -229,7 +238,7 @@ async def test_timeout_or_crash_does_not_replay(install, code, reason):
 
 
 async def test_forced_shutdown_while_busy(install):
-    async with simulation(install, console=False) as c:
+    async with simulation(install) as c:
         await c.send("tools/call", {
             "name": "stata_run_selection", "arguments": {"selection": "slow"},
         })
@@ -290,6 +299,10 @@ async def test_live_stata(tmp_path):
             selection='clear\nset obs 3\ngenerate x = _n\nlog using "session.log", text name(smoke)\ndisplay 6 * 7',
         )
         assert "42" in text
+        executable = await c.call(
+            "stata_run_selection", selection="python: import sys; print(sys.executable)"
+        )
+        assert sys.executable in executable
         await c.call("stata_run_file", file_path=str(script))
         assert "log-marker-42" in (work / "session.log").read_text(encoding="utf-8")
         assert (work / "result.png").read_bytes().startswith(b"\x89PNG")

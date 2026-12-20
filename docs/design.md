@@ -2,6 +2,12 @@
 
 The MCP client owns one stdio process. That process serves tool discovery, validates arguments and owns a map from session IDs to worker processes. Each worker imports the PyStata shipped with the configured installation. The server does not open a network socket, register a background service, inspect editor settings or redistribute Stata.
 
+### Python selection
+
+Point the client at the Python executable that owns your packages and pass `-P -m stata_mcp`. The server uses Python's `spawn` start method, so each worker starts with the same interpreter and package search path. The worker adds the selected Stata installation's utility directories for PyStata. Session memory remains separate. The server does not activate Conda, search for a different Python on PATH or change Stata's persistent Python settings.
+
+The simulated worker reports its executable, environment prefix and the location of an imported package to the test client. The live test also runs Python inside Stata. Use `python -P -m stata_mcp --version` to check the launcher without starting Stata.
+
 ### Why these decisions matter
 
 | Report from the editor extension | Behavior in this project | Where to check |
@@ -17,10 +23,11 @@ The tests cover this implementation. They do not reproduce every environment in 
 
 ### Verify the package
 
-From a checkout, create a temporary environment and exercise the installed command.
+From a checkout, install the test dependencies into your selected development Python and exercise both the module and the console command.
 
 ```sh
-uv run --isolated --extra test python -m pytest -q
+python -m pip install ".[test]"
+python -m pytest -q
 ```
 
 [CI](../.github/workflows/ci.yml) uses Windows and Ubuntu with Python 3.11 and 3.13. It starts the package entry point, sends JSON-RPC over real pipes, and checks tool calls with synthetic protocol fixtures. The fake installation implements a small set of commands for lifecycle tests. It cannot check Stata syntax, licensing, graph rendering or the behavior of proprietary clients.
@@ -32,7 +39,7 @@ On a machine with a licensed installation, set the two environment variables bel
 ```powershell
 $env:STATA_MCP_TEST_ROOT = 'C:\Program Files\Stata18'
 $env:STATA_EDITION = 'mp'
-uv run --isolated --extra test python -m pytest -q -k test_live_stata
+python -m pytest -q -k test_live_stata
 ```
 
 The live test creates a fresh process, three synthetic observations and a temporary directory. It checks output, state across calls, a named log, a Unicode do-file path, PNG export and a Stata error code. It does not connect to an existing session. Confirm the test reports a pass. An unset test root causes a skip.

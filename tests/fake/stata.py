@@ -1,6 +1,7 @@
 """Check the wrapper's commands and model a stateful runtime, without parsing Stata."""
 
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -29,6 +30,9 @@ def run(command, *, echo, inline):
         result = str(Path.cwd())
     elif code == "pid":
         result = str(os.getpid())
+    elif code == "python":
+        import jsonschema
+        result = "\n".join((sys.executable, sys.prefix, jsonschema.__file__))
     elif code == "slow":
         (config.root / "busy").write_text(str(os.getpid()), encoding="ascii")
         time.sleep(60)

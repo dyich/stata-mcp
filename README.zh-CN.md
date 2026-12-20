@@ -6,40 +6,27 @@
 
 **当前为预览版。** GitHub Actions 在 Windows 和 Linux 上启动真实的 MCP 命令，模拟 PyStata 执行。真实 Stata 和三款客户端的桌面界面需另行验证。
 
-## 安装
+## 默认安装到已有的 Python 环境
 
-准备好 [uv](https://docs.astral.sh/uv/)、Git 和已授权的本机 Stata。确认安装目录下有 `utilities/pystata/config.py`。项目需要 Python 3.11 及以上版本，选择与本机 PyStata 兼容的版本。下面两种方式任选一种。
+MCP 服务、PyStata 工作进程和 Stata 的 `python:` 命令默认共用启动服务的 Python。想直接使用 Anaconda 里已有的包，就在 Anaconda Prompt 中切换到装有这些包的环境，再执行下面的命令。
 
-**直接从 GitHub 安装**
-
-```sh
-uv tool install --python 3.13 git+https://github.com/dyich/stata-mcp.git
-uv tool dir --bin
-```
-
-**先拉取代码，检查后再安装**
+需要 Git、与本机 PyStata 兼容的 Python 3.11 或更高版本，以及已授权的本机 Stata。确认 Stata 安装目录下有 `utilities/pystata/config.py`。本项目依赖 Python 的 `mcp` 包 2.3 及以上的 2.x 版本。如果同一环境内有程序要求 1.x，请先检查依赖冲突。
 
 ```sh
-git clone https://github.com/dyich/stata-mcp.git
-cd stata-mcp
-uv tool install --python 3.13 .
+python -c "import sys; print(sys.executable)"
+python -m pip install git+https://github.com/dyich/stata-mcp.git
+python -P -m stata_mcp --version
 ```
 
-在 Windows PowerShell 中查看启动程序的实际路径和版本。
+将第一条命令显示的 Python 完整路径填入客户端的 `command`。即使从桌面打开客户端，也会使用这个解释器。最后一条命令可以核对版本和解释器路径。`-P` 可以避免 Python 自动把启动目录放在模块搜索路径的首位。如果已下载源码，可在项目根目录用 `python -m pip install .` 代替第二条命令。
 
-```powershell
-$exe = Join-Path (uv tool dir --bin) 'stata-mcp.exe'
-$exe
-& $exe --version
-```
-
-macOS 和 Linux 可用 `command -v stata-mcp` 查看命令路径。平时由客户端自动启动。直接双击程序或在终端运行不带参数的命令时，它会等待 MCP 请求。
+**从旧版 uv 安装迁移**。即使指定 Anaconda 的解释器，`uv tool install --python …` 也会创建独立环境。先按下文修改所有使用旧启动程序的客户端，重启后核对包路径。确认旧会话已关闭，再用 `uv tool uninstall stata-mcp` 移除旧工具及其专用环境。
 
 ## 配置
 
-下文用虚拟用户名和 Stata/MP 举例。把 `command` 改为刚刚查到的路径，把 `--stata-path` 后面的值改为包含 `utilities` 的 Stata 安装目录。按实际版本填写 `mp`、`se` 或 `be`。也可以在客户端环境中设置 `STATA_PATH` 和 `STATA_EDITION`，命令行参数优先。
+下文以 Windows 上的 Anaconda 和 Stata/MP 为例。把 `command` 改为刚刚查到的 Python 路径，把 `--stata-path` 后面的值改为包含 `utilities` 的 Stata 安装目录。按实际版本填写 `mp`、`se` 或 `be`。也可以在客户端环境中设置 `STATA_PATH` 和 `STATA_EDITION`，命令行参数优先。
 
-已有同名 HTTP 服务时，先保存原配置，再替换该客户端的 `stata-mcp` 条目，移除旧的 URL 和代理参数。保留其他 MCP 服务。保存后重启客户端。建议先迁移一个客户端，验证通过后再迁移其余客户端。
+已有同名服务时，只更新该客户端的 `stata-mcp` 条目，移除旧的 URL 和代理参数。保存后重启客户端。
 
 ### Codex
 
@@ -47,8 +34,8 @@ macOS 和 Linux 可用 `command -v stata-mcp` 查看命令路径。平时由客�
 
 ```toml
 [mcp_servers.stata-mcp]
-command = 'C:/Users/alex/.local/bin/stata-mcp.exe'
-args = ['--stata-path', 'C:/Program Files/Stata18', '--edition', 'mp']
+command = 'C:/Users/alex/anaconda3/python.exe'
+args = ['-P', '-m', 'stata_mcp', '--stata-path', 'C:/Program Files/Stata18', '--edition', 'mp']
 ```
 
 ### Claude Code
@@ -56,7 +43,7 @@ args = ['--stata-path', 'C:/Program Files/Stata18', '--edition', 'mp']
 [Claude Code](https://code.claude.com/docs/en/mcp) 用户可用 `claude mcp get stata-mcp` 查看已有条目的作用范围。已有同名服务时，按下方 JSON 更新原条目。仅在首次添加时运行以下命令。
 
 ```sh
-claude mcp add --transport stdio --scope user stata-mcp -- "C:/Users/alex/.local/bin/stata-mcp.exe" --stata-path "C:/Program Files/Stata18" --edition mp
+claude mcp add --transport stdio --scope user stata-mcp -- "C:/Users/alex/anaconda3/python.exe" -P -m stata_mcp --stata-path "C:/Program Files/Stata18" --edition mp
 ```
 
 ### Antigravity 和其他 JSON 客户端
@@ -67,8 +54,8 @@ claude mcp add --transport stdio --scope user stata-mcp -- "C:/Users/alex/.local
 {
   "mcpServers": {
     "stata-mcp": {
-      "command": "C:/Users/alex/.local/bin/stata-mcp.exe",
-      "args": ["--stata-path", "C:/Program Files/Stata18", "--edition", "mp"]
+      "command": "C:/Users/alex/anaconda3/python.exe",
+      "args": ["-P", "-m", "stata_mcp", "--stata-path", "C:/Program Files/Stata18", "--edition", "mp"]
     }
   }
 }
@@ -81,6 +68,13 @@ claude mcp add --transport stdio --scope user stata-mcp -- "C:/Users/alex/.local
 > 用 stata_run_selection 在名为 demo 的新会话中运行 `scalar answer = 6 * 7`。用相同的 session_id 再单独运行 `display answer`。把输出给我看，最后用 stata_session 销毁 demo 会话。
 
 第二次调用应返回 `42`。工具能列出只说明 MCP 已启动，执行成功才能确认 Stata 路径、版本和授权可用。
+
+用 `stata_run_selection` 执行下面的 Stata 命令，核对解释器和库的实际路径。第二行适用于已经安装 NumPy 和 pandas 的环境。
+
+```stata
+python: import sys; print(sys.executable)
+python: import numpy, pandas; print(numpy.__file__); print(pandas.__file__)
+```
 
 | 工具 | 主要参数 | 功能 |
 | --- | --- | --- |
@@ -100,6 +94,6 @@ claude mcp add --transport stdio --scope user stata-mcp -- "C:/Users/alex/.local
 
 只运行可信代码。Stata 使用本机账户权限，可以读写文件和执行外部命令。MCP 输出会交给客户端，客户端可能将结果发给模型服务商。处理敏感数据时请控制输出范围。
 
-从 Git 安装的版本可用 `uv tool upgrade stata-mcp` 更新。卸载时先移除相应的客户端配置，再执行 `uv tool uninstall stata-mcp`。
+使用同一个 Python 执行 `python -m pip install --upgrade git+https://github.com/dyich/stata-mcp.git` 即可更新。卸载时先移除相应的客户端配置，再执行 `python -m pip uninstall stata-mcp`。
 
 [设计记录](docs/design.md)列出了参考项目、对应问题和可选的真机测试。此项目由社区独立维护，与 StataCorp 无隶属关系。
