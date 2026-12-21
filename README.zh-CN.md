@@ -80,18 +80,30 @@ python: import numpy, pandas; print(numpy.__file__); print(pandas.__file__)
 | --- | --- | --- |
 | `stata_run_selection` | `selection` | 用 `include` 执行 UTF-8 代码片段。默认沿用会话当前目录。 |
 | `stata_run_file` | `file_path` | 用 `do` 执行原始文件。默认切换到该文件所在目录。 |
-| `stata_session` | `action`、`session_id` | `list` 查看状态，`destroy` 结束指定会话并释放内存。 |
+| `stata_status` | `session_id`、`wait_seconds` | 运行中查看最新输出，结束后可重复获取结果和图片。 |
+| `stata_session` | `action`、`session_id` | `list` 查看会话，`stop` 请求中断当前命令，`destroy` 销毁会话并丢弃未保存的状态。 |
 
 前两个工具还支持 `working_dir`、`session_id` 和 `timeout`。推荐提供绝对路径。相对文件名从指定的 `working_dir` 解析，省略时从 MCP 启动目录解析。Stata 目录切换会延续到该会话的下次调用。路径可以带中文和空格，不能含双引号、换行、美元符号或反引号。Windows 的反斜杠路径分隔符可以正常使用，Linux 和 macOS 上的文件名不能包含反斜杠。
+
+## 0.4.0 的长任务和中断
+
+`timeout` 现在控制一次调用等待回复的时间，默认 50 秒，包含首次加载，可设为 1 至 86,400 秒。返回 `running` 后任务继续执行。用同一个 `session_id` 调用 `stata_status` 查看结果，避免重复提交。`wait_seconds` 默认为 0，可设为 0 至 1,800 秒。建议每次等待都短于客户端自身的超时限制。
+
+例如，要在 `demo` 中跑一段耗时较长的代码，可以让客户端这样做。
+
+> 在 demo 会话中运行代码。如果仍在执行，每次用 stata_status 等待最多 30 秒，直到返回结果。不要重复运行原代码。
+
+取消单次请求后，只要客户端仍与服务保持连接，任务就会继续。要停止计算，用 `stata_session` 的 `stop`。某些计算需要等一段时间才能中断。已经执行的数据修改和文件写入不会回滚。可用 `stata_status` 确认最终结果。新任务会替换上次结果，如果上次结果还没读过，新回复会附上那次输出的末尾。
 
 ## 会话、日志和图形
 
 - 默认会话名是 `default`，最长 128 个字符，支持中文和空格，不能全为空白或包含控制字符。同一个服务进程内，指定相同会话名可以继续使用内存里的数据和全局宏。不同客户端各自启动进程，即使会话名相同，也不会共享内存。会话间仍能读写同一磁盘文件。
 - 同一会话正在执行时，新请求会收到忙碌提示。需要并行时换一个会话名。每个进程默认最多 4 个会话，可用 `--max-sessions` 调整。会话会保留到手动销毁或服务退出。
-- `timeout` 可设为 1 至 86,400 秒，默认 600 秒，包含首次加载时间。客户端自身也可能有超时限制。超时、取消或执行进程崩溃会丢失该会话未保存的内存状态。程序不会自动重跑。重试前请检查已经写出的文件。
-- 长输出默认保留首尾约 40,000 个字符，Windows 换行计为一个字符。可用 `--max-chars` 调整。每次调用使用独立的临时文件，遇到文件占用时会在会话结束时再次尝试清理。配置 `--log-dir` 可保留带时间戳的完整日志。程序不会主动关闭你的 Stata 日志。
-- 两个执行工具会把同一份输出预览放进 `content[0].text` 和 `structuredContent.output`，包括 Stata 报错。优先读取结构化结果的客户端也能看到正文，并可读取会话名 `session_id`、耗时 `duration_ms`、截断标记 `truncated` 和启用日志时的文件路径 `output_file`。
-- 需要保存图形时，在脚本中明确写出 `graph export "fit.png", replace` 等命令。程序会保留脚本原本的作图和命名行为。
+- 客户端断开连接、进程退出或执行 `destroy` 会丢失未保存的会话状态。请及时保存重要数据。程序不会自动重跑。
+- 长输出默认保留首尾约 40,000 个字符，Windows 换行计为一个字符。可用 `--max-chars` 调整。配置 `--log-dir` 可把捕获到的输出写入带时间戳的日志。会话结束时会清理临时目录。程序不会主动关闭你的 Stata 日志。
+- 执行和查询结果的正文位于 `content[0].text`。纯文本结果还提供 `structuredContent.output`、`session_id`、`duration_ms` 和 `state`（`running`、`finished`、`failed` 或 `stopped`），适用时另有 `truncated` 和 `output_file`。带图片的结果省略 `structuredContent`，避免部分客户端隐藏图片。
+- Stata 作图后直接返回 PNG。一次画多张图时，给每张指定不同的 `name()`，否则未命名的图会互相覆盖。默认的 Matplotlib 后端会在 `plt.show()` 或代码结束时收集图片并关闭图窗，已有的 `MPLBACKEND` 设置优先。每次最多返回 10 张图。想另存文件时，使用 `graph export "fit.png", replace` 或 `plt.savefig(...)`。
+- 如果环境中没有原命令，`browse` 和 `edit` 会把选中的前 10 行发给客户端，无法交互编辑。`winexec` 的备用实现通过系统命令行启动外部程序。客户端从 Windows 系统目录启动时，服务会切换到“文档”或用户主目录。
 
 只运行可信代码。Stata 使用本机账户权限，可以读写文件和执行外部命令。MCP 输出会交给客户端，客户端可能将结果发给模型服务商。处理敏感数据时请控制输出范围。
 

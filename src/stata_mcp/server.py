@@ -15,7 +15,7 @@ from mcp import MCPError, stdio_server
 from mcp.server.lowlevel.server import Server
 from mcp_types.version import LATEST_MODERN_VERSION
 
-from .sessions import Sessions
+from .sessions import RUN_WAIT, Sessions
 
 SESSION = {
     "type": "string", "minLength": 1, "maxLength": 128,
@@ -24,18 +24,21 @@ SESSION = {
 }
 RUN = {
     "session_id": {**SESSION, "description": "Reuse this session's data. Defaults to default."},
-    "timeout": {"type": "integer", "minimum": 1, "maximum": 86400, "default": 600,
-                "description": "Seconds including startup. A timeout discards this session."},
+    "timeout": {"type": "integer", "minimum": 1, "maximum": 86400, "default": RUN_WAIT,
+                "description": "Seconds to wait before returning progress, including startup. "
+                               "Never stops Stata or loses data."},
     "working_dir": {"type": "string", "minLength": 1,
                     "description": "Existing directory for Stata. Prefer an absolute path."},
 }
 
 
-def tool(name, description, properties, required=()):
+def tool(name, description, properties, required=(), read_only=False):
     return types.Tool(
         name=name,
         description=description,
-        annotations=types.ToolAnnotations(read_only_hint=False, destructive_hint=True),
+        annotations=types.ToolAnnotations(
+            read_only_hint=read_only, destructive_hint=not read_only
+        ),
         input_schema={
             "type": "object", "properties": properties,
             "required": list(required), "additionalProperties": False,
@@ -48,23 +51,39 @@ TOOLS = {
         tool(
             "stata_run_selection",
             "Execute trusted Stata code in a persistent local session. "
-            "Use graph export to save a graph. Omit working_dir to keep Stata's current folder.",
+            "Graphs are returned as images, so export one only when the user wants a file. "
+            "Stata overwrites unnamed graphs. Add name() to get several from one call. "
+            "Long code returns progress. Then use stata_status and do not run it again. "
+            "Omit working_dir to keep Stata's current folder.",
             {"selection": {"type": "string", "minLength": 1}, **RUN},
             ["selection"],
         ),
         tool(
             "stata_run_file",
             "Run an existing .do file unchanged. Defaults to its parent directory. "
-            "Resolve a relative file_path against working_dir or the server launch directory.",
+            "Resolve a relative file_path against working_dir or the server launch directory. "
+            "Long files return progress. Then use stata_status and do not run it again.",
             {"file_path": {"type": "string", "minLength": 1}, **RUN},
             ["file_path"],
         ),
         tool(
             "stata_session",
-            "List this client's sessions or destroy one by session_id. "
-            "Destroy stops any active command and discards unsaved state.",
-            {"action": {"type": "string", "enum": ["list", "destroy"], "default": "list"},
+            "List this client's sessions, or stop or destroy one by session_id. "
+            "Stop interrupts the active command and keeps the data. "
+            "Destroy discards unsaved state. Only destroy when the user agrees.",
+            {"action": {"type": "string", "enum": ["list", "stop", "destroy"], "default": "list"},
              "session_id": SESSION},
+        ),
+        tool(
+            "stata_status",
+            "Check a run without changing it. Returns the latest output while it runs, "
+            "then its full result.",
+            {"session_id": {**SESSION, "description": "Defaults to default."},
+             "wait_seconds": {
+                 "type": "integer", "minimum": 0, "maximum": 1800, "default": 0,
+                 "description": "Wait up to this long for the run to end. Stay below the "
+                                "client's tool timeout, 60 seconds by default in Codex."}},
+            read_only=True,
         ),
     )
 }
@@ -138,32 +157,46 @@ async def serve(options):
                 content=[types.TextContent(text=argument_error(problem))],
                 is_error=True,
             )
-        details = None
+        details, images = None, []
         try:
             if params.name == "stata_session":
                 text, failed = await sessions.manage(args), False
             else:
                 started = monotonic()
-                result = await sessions.run(args)
+                if params.name == "stata_status":
+                    result = await sessions.status(args)
+                else:
+                    result = await sessions.execute(args)
                 text, failed = result["text"], result["error"]
+                images = result.get("images", [])
+                run = result.get("run")
+                seconds = run.seconds if run else monotonic() - started
                 # Some clients show only structuredContent when both formats exist.
                 # Mirror the same bounded preview, including any Stata error.
                 details = {
                     "output": text,
                     "session_id": args.get("session_id", "default"),
-                    "duration_ms": round((monotonic() - started) * 1000),
+                    "duration_ms": round(seconds * 1000),
                     **result.get("details", {}),
                 }
         except (OSError, ValueError) as exc:
             text, failed = str(exc), True
         return types.CallToolResult(
-            content=[types.TextContent(text=text)], structured_content=details, is_error=failed
+            content=[
+                types.TextContent(text=text),
+                *(types.ImageContent(data=data, mime_type="image/png") for data in images),
+            ],
+            # For the same reason, structured content would hide the images.
+            structured_content=None if images else details,
+            is_error=failed,
         )
 
     server = Server(
         "stata-mcp", version=version("stata-mcp"),
         instructions="Only run trusted Stata code. Reuse session_id for related requests. "
-                     "A client restart loses the session. Never silently retry a failed do-file.",
+                     "A client restart loses the session. Never silently retry a failed do-file. "
+                     "If code is still running, follow it with stata_status. "
+                     "Sessions stay open until the client exits, so do not close them unasked.",
         on_list_tools=list_tools,
         on_call_tool=call_tool,
         get_tool_input_schema=lambda key: TOOLS[key].input_schema if key in TOOLS else None,
@@ -173,6 +206,14 @@ async def serve(options):
             await server.run(Requests(reader), writer, server.create_initialization_options())
     finally:
         await sessions.close()
+
+
+def leave_system_folder():
+    """Claude Desktop starts servers in C:\\Windows\\system32. Never save files there."""
+    windows = os.getenv("SystemRoot")
+    if windows and Path.cwd().is_relative_to(Path(windows).resolve()):
+        documents = Path.home() / "Documents"
+        os.chdir(documents if documents.is_dir() else Path.home())
 
 
 def edition(value):
@@ -203,4 +244,5 @@ def main():
     if options.log_dir:
         options.log_dir = options.log_dir.expanduser().resolve()
         options.log_dir.mkdir(parents=True, exist_ok=True)
+    leave_system_folder()
     asyncio.run(serve(options))

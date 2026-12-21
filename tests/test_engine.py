@@ -1,6 +1,7 @@
-"""Regression tests for output capture and session cleanup."""
+"""Unit tests for output, pictures and clean-up."""
 
 import asyncio
+import os
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,74 +9,225 @@ from unittest.mock import Mock
 
 import pytest
 
-from stata_mcp.engine import _execute, _output
-from stata_mcp.sessions import Session
+from stata_mcp import server
+from stata_mcp.engine import ALREADY_READ, Engine, Output
+from stata_mcp.sessions import Run, Session, Sessions, _lock, sweep
+
+
+def fake(chunks=()):
+    chunks = list(chunks)
+    return SimpleNamespace(
+        get_output=lambda: chunks.pop(0) if chunks else "",
+        get_encode_str=str.encode,
+        stlib=SimpleNamespace(StataSO_Execute=Mock(return_value=0)),
+        chunks=chunks,
+    )
+
+
+def collect(chunks, limit):
+    output = Output(fake(chunks), limit)
+    while output.read():
+        pass
+    return output
 
 
 def test_locked_scratch_files_do_not_hide_or_poison_results(tmp_path, monkeypatch):
+    config = fake()
     paths = []
-
-    def capture(path, replace):
-        assert not replace
-        output = Path(path)
-        assert not output.exists()
-        output.write_bytes("结果\r\n".encode())
-        paths.append(output)
 
     def run(command, **kwargs):
         source = Path(command.split('"')[1])
         assert source.read_bytes() == b"display ///\n 42\n"
         paths.append(source)
+        config.chunks.append("结果\r\n")
 
     def locked(*args, **kwargs):
         raise PermissionError("still open")
 
     monkeypatch.setattr(Path, "unlink", locked)
-    config = SimpleNamespace(set_output_file=capture, close_output_file=Mock())
-    stata = SimpleNamespace(run=run)
-    job = {"code": "display ///\r\n 42", "cwd": None}
+    engine = Engine(config, SimpleNamespace(run=run), tmp_path, None, 256)
+    monkeypatch.setattr(engine, "images", lambda: ([], ""))
     for _ in range(2):
-        result = _execute(config, stata, job, tmp_path, None, 256)
+        result = engine.run({"code": "display ///\r\n 42", "cwd": None})
         assert result["text"] == "结果"
         assert not result["error"]
-    assert len(set(paths)) == 4
+    assert len(set(paths)) == 2
 
 
-def test_normalize_before_counting_or_splitting(tmp_path):
-    path = tmp_path / "out"
-    path.write_bytes(b"a\r\n" * 128)
-    assert _output(path, 256) == ("a\n" * 128, False)
+@pytest.mark.parametrize("message,text", [
+    (ALREADY_READ, "shown\nr(111);"),
+    ("r(111);", "shown\nr(111);"),
+    ("PyStata broke", "shown\nr(111);\nPyStata broke"),
+])
+def test_error_text_appears_once(tmp_path, monkeypatch, message, text):
+    config = fake()
+
+    def run(command, **kwargs):
+        config.chunks.append("shown\nr(111);\n")
+        raise SystemError(message)
+
+    engine = Engine(config, SimpleNamespace(run=run), tmp_path, None, 256)
+    monkeypatch.setattr(engine, "images", lambda: ([], ""))
+    result = engine.run({"code": "x", "cwd": None})
+    assert result["error"] and result["text"] == text
+
+
+def test_normalize_before_counting_or_splitting():
+    # A line ending may be split between two reads.
+    assert collect(["a\r", "\nb\r\n"] * 64, 256).text() == ("a\nb\n" * 64, False)
     for n in (200, 5000):
-        path.write_bytes(("测\r\n" * n + "r(111)").encode())
-        text, shortened = _output(path, 257)
-        assert shortened and "\r" not in text and "�" not in text
+        text, shortened = collect(["测\r\n" * n, "r(111)"], 257).text()
+        assert shortened and "\r" not in text
         assert text.startswith("测\n" * 64) and text.endswith("r(111)")
 
 
+def test_long_output_keeps_its_ends_and_little_memory():
+    output = collect([f"line {i}\n" for i in range(20000)], 1000)
+    assert len(output.head) + len(output.tail) <= 2000
+    text, shortened = output.text()
+    assert shortened and text.startswith("line 0\n") and text.endswith("line 19999\n")
+    assert collect(["x" * 600, "y" * 400], 1000).text() == ("x" * 600 + "y" * 400, False)
+    recent = collect([f"line {i}\n" for i in range(5000)], 40000).recent()
+    assert recent.startswith("[earlier output omitted]\nline ") and len(recent) < 4100
+
+
+def test_figures_are_captured_without_a_window(tmp_path, monkeypatch):
+    matplotlib = pytest.importorskip("matplotlib")
+    monkeypatch.chdir(tmp_path)
+    previous = matplotlib.get_backend()
+    matplotlib.use("module://stata_mcp.figures")
+    import matplotlib.pyplot as plt
+
+    from stata_mcp import figures
+
+    try:
+        for _ in range(2):
+            plt.plot([1, 2])
+            plt.show()
+        assert not plt.get_fignums()
+        plt.plot([2, 1])  # Not shown, as at the end of a notebook cell.
+        images, problems = figures.take()
+        assert len(images) == 3 and not problems
+        assert all(image.startswith(b"\x89PNG") for image in images)
+        plt.title("$\\broken{$")
+        images, problems = figures.take()
+        assert not images and "not attached" in problems[0]
+        assert figures.take() == ([], [])
+        assert not list(tmp_path.iterdir())
+    finally:
+        matplotlib.use(previous)
+
+
+def test_sweep_removes_only_abandoned_folders(tmp_path):
+    for name in ("stata-mcp-dead", "stata-mcp-live", "stata-mcp-unknown", "stata-mcp-repo", "other"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "big.tmp").write_bytes(b"x")
+    _lock(tmp_path / "other" / "lock").close()
+    unrelated = tmp_path / "stata-mcp-repo" / "lock"
+    unrelated.write_bytes(b"another program")
+    _lock(tmp_path / "stata-mcp-dead" / "lock").close()
+    with _lock(tmp_path / "stata-mcp-live" / "lock"):
+        sweep(tmp_path)
+        assert {path.name for path in tmp_path.iterdir()} == {
+            "stata-mcp-live", "stata-mcp-unknown", "stata-mcp-repo", "other"
+        }
+        assert unrelated.read_bytes() == b"another program"
+        assert (tmp_path / "stata-mcp-live" / "big.tmp").exists()
+    sweep(tmp_path)
+    assert not (tmp_path / "stata-mcp-live").exists()
+
+
+def test_never_work_in_the_windows_folder(tmp_path, monkeypatch):
+    system = tmp_path / "Windows" / "system32"
+    system.mkdir(parents=True)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("SystemRoot", str(tmp_path / "Windows"))
+    monkeypatch.setattr(Path, "home", lambda: home)
+    for documents in (False, True):
+        if documents:
+            (home / "Documents").mkdir()
+        monkeypatch.chdir(system)
+        server.leave_system_folder()
+        assert Path.cwd() == (home / "Documents" if documents else home)
+    monkeypatch.chdir(tmp_path)
+    server.leave_system_folder()
+    assert Path.cwd() == tmp_path
+    monkeypatch.delenv("SystemRoot")
+    server.leave_system_folder()
+
+
 @pytest.mark.asyncio
-async def test_close_yields_and_waits_for_receiver_before_closing_pipe():
+async def test_stop_during_startup_skips_the_command():
+    sessions = Sessions(None)
+    session = Session.__new__(Session)
+    session.pipe = Mock()
+    session.ready = asyncio.get_running_loop().create_future()
+    session.run = Run(session.ask("run", job={"code": "slow"}))
+    asyncio.get_running_loop().call_soon(session.ready.set_result, {})
+    assert "Stopped before execution" in await sessions.stop("A", session)
+    session.pipe.send_bytes.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [True, False])
+async def test_stop_does_not_hide_a_concurrent_result(error):
+    sessions = Sessions(None)
+    result = asyncio.get_running_loop().create_future()
+
+    async def stop(action):
+        assert action == "stop"
+        result.set_result({"error": error, "text": "r(111);" if error else "done"})
+        await asyncio.sleep(0)
+        session.run = None  # The session may have moved on by now.
+
+    async def work():
+        return await result
+
+    session = SimpleNamespace(ask=stop, ready=Mock(), run=Run(work()))
+    if error:
+        with pytest.raises(ValueError, match=r"r\(111\)"):
+            await sessions.stop("A", session)
+    else:
+        assert "finished" in await sessions.stop("A", session)
+
+
+@pytest.mark.asyncio
+async def test_close_yields_and_waits_for_reader_before_closing_pipe():
     session = Session.__new__(Session)
     session.process = Mock()
     session.process.is_alive.side_effect = [True, True, True, False]
-    session.pipe = Mock()
-    session.temp = Mock()
-    session.pending = asyncio.get_running_loop().create_future()
-    stopped = asyncio.Event()
+    session.pipe, session.temp, session.lock, session.reader = Mock(), Mock(), Mock(), Mock()
     loop = asyncio.get_running_loop()
+    session.ready = loop.create_future()
+    session.ready.set_result({})
+    release = loop.create_future()
+    session.run = SimpleNamespace(active=True, task=release)
+    stopped = asyncio.Event()
     main = threading.get_ident()
 
     def join(timeout):
         assert threading.get_ident() != main
-        assert 0 < timeout <= 1
+        assert 0 < timeout <= 5
 
     session.process.join.side_effect = join
+    session.reader.join.side_effect = join
     session.process.close.side_effect = lambda: loop.call_soon_threadsafe(stopped.set)
     closing = asyncio.create_task(session.close())
     await asyncio.wait_for(stopped.wait(), 3)
+    session.reader.join.assert_called_once()
     session.pipe.close.assert_not_called()
     session.temp.cleanup.assert_not_called()
-    session.pending.set_exception(EOFError())
+    release.set_exception(EOFError())
     await asyncio.wait_for(closing, 3)
     session.pipe.close.assert_called_once()
     session.temp.cleanup.assert_called_once()
     session.process.kill.assert_called_once()
+
+
+def test_substitute_commands_ship_with_the_package():
+    folder = Path(server.__file__).parent / "ado"
+    for path in folder.glob("*.ado"):
+        assert f"program define {path.stem}" in path.read_text(encoding="utf-8")
+    assert {"browse", "br", "edit", "winexec"} <= {path.stem for path in folder.glob("*.ado")}
+    assert os.listdir(folder)

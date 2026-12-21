@@ -1,10 +1,16 @@
 """A PyStata test double, imported only inside a test's temporary installation."""
 
 from pathlib import Path
+from types import SimpleNamespace
 
 root = Path(__file__).resolve().parents[2]
-stream = None
 streaming = True
+stoutputf = None
+buffer = []
+executed = []
+graphs = []
+macros = {}
+broken = False
 
 
 def init(edition, splash):
@@ -21,12 +27,33 @@ def set_streaming_output(flag, perm=False):
     streaming = flag != "off"
 
 
-def set_output_file(path, replace):
-    global stream
-    assert not streaming
-    assert not replace
-    stream = open(path, "x", encoding="utf-8")
+def get_encode_str(text):
+    return text.encode()
 
 
-def close_output_file():
-    stream.close()
+def get_output():
+    """Hand over the text once, as PyStata does."""
+    text = "".join(buffer)
+    buffer.clear()
+    return text
+
+
+def execute(command, echo):
+    command = command.decode()
+    executed.append(command)
+    if command == "quietly _gr_list on":
+        graphs.clear()
+    elif command == "quietly _gr_list list":
+        macros["r(_grlist)"] = " ".join(graphs)
+    elif command.startswith("quietly graph export"):
+        name = command.split("name(")[1].split(")")[0]
+        Path(command.split('"')[1]).write_bytes(b"picture of " + name.encode())
+    return 0
+
+
+def set_break():
+    global broken
+    broken = True
+
+
+stlib = SimpleNamespace(StataSO_Execute=execute, StataSO_SetBreak=set_break)

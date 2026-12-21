@@ -10,9 +10,14 @@ from . import config
 value = "empty"
 
 
+def show(text):
+    config.buffer.append(text)
+
+
 def run(command, *, echo, inline):
     global value
-    assert not echo and not inline
+    assert not echo and not inline and not config.streaming
+    config.broken = False
     verb, literal = command.split(" ", 1)
     assert literal.startswith('"') and literal.endswith('"'), command
     path = Path(literal[1:-1])
@@ -35,10 +40,29 @@ def run(command, *, echo, inline):
         result = "\n".join((sys.executable, sys.prefix, jsonschema.__file__))
     elif code == "slow":
         (config.root / "busy").write_text(str(os.getpid()), encoding="ascii")
-        time.sleep(60)
+        for i in range(600):
+            show(f"step {i}\n")
+            time.sleep(0.1)  # Like a native call, this leaves PyStata's own frame on top.
+            if config.broken:
+                raise SystemError("--Break--\nr(1);")
         result = "late"
+    elif code == "brief":
+        show("first half\n")
+        time.sleep(2)
+        result = "second half"
+    elif code == "flood":
+        for i in range(2000):
+            show(f"line {i}\r\n")
+            if i % 100 == 0:
+                time.sleep(0.01)
+        result = "end"
+    elif code.startswith("graphs "):
+        config.graphs += code.split()[1:]
+        result = "drawn"
+    elif code == "executed":
+        result = "\n".join(config.executed)
     elif code == "bad":
-        print("before error", file=config.stream)
+        show("before error\n")
         raise SystemError("variable x not found\nr(111);")
     elif code == "crash":
         os._exit(9)
@@ -46,4 +70,4 @@ def run(command, *, echo, inline):
         result = "begin" + "测" * 50000 + "end"
     else:
         result = f"{verb} {code}"
-    print(result, file=config.stream)
+    show(result + "\n")

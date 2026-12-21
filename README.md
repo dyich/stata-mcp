@@ -80,20 +80,28 @@ python: import numpy, pandas; print(numpy.__file__); print(pandas.__file__)
 | --- | --- | --- |
 | `stata_run_selection` | `selection` | Runs a UTF-8 snippet via Stata's `include`. Keeps the current directory unless specified. |
 | `stata_run_file` | `file_path` | Runs an existing `.do` file unchanged. By default Stata changes to its parent directory. |
-| `stata_session` | `action`, `session_id` | `list` returns session states. `destroy` stops one session, including any running command. |
+| `stata_status` | `session_id`, `wait_seconds` | Shows recent output or returns the last completed result, including any images. |
+| `stata_session` | `action`, `session_id` | `list` shows sessions. `stop` requests an interrupt. `destroy` closes the session and discards unsaved state. |
 
-Both execution tools accept `working_dir`, `session_id` (default `default`) and `timeout` (1–86,400 seconds, default 600 including startup). Session names can contain up to 128 characters, including Chinese and spaces. Blank names and control characters are rejected.
+**Long jobs in 0.4.0.** Both execution tools accept `working_dir`, `session_id` (default `default`) and `timeout` (1–86,400 seconds, default 50 including startup). The timeout now controls how long to wait for a reply. When a call returns `running`, the job continues. Call `stata_status` with the same session ID instead of submitting the code again. Its `wait_seconds` argument (0–1,800, default 0) lets you wait for completion. Keep each wait below your client's tool timeout.
+
+Session names can contain up to 128 characters, including Chinese and spaces. Blank names and control characters are rejected.
 
 Prefer absolute paths. A relative file name is resolved against `working_dir` or the server launch directory. The directory change persists inside that session. Paths with quotes, newlines, Stata macro expansion characters or literal backslashes in POSIX filenames are rejected. Windows path separators work as usual.
 
-Use explicit Stata commands such as `graph export "fit.png", replace` when you need a file. The server does not inject graph names or start a viewer.
+### Graphs and data previews
+
+Stata plots return as PNG images. Use distinct `name()` options for several plots in one call because Stata replaces unnamed graphs. The worker defaults to a noninteractive Matplotlib backend that captures `plt.show()` and open figures at the end of a run. An explicit `MPLBACKEND` takes precedence. A result can include up to ten images. To save a file yourself, use `graph export "fit.png", replace` or `plt.savefig(...)`.
+
+In headless sessions, bundled fallback commands let `browse` and `edit` list the first ten selected rows. These previews can expose data to the client. They do not open an editor. The `winexec` fallback launches an external command through the shell. When a native or installed command is available it takes precedence. If a client starts the server in the Windows system directory, it changes to Documents or the user's home directory.
 
 ## Session and data safety
 
 - Each client process owns its sessions. Reuse a session for sequential work. Choose distinct IDs for parallel work. A busy session rejects overlapping calls. Use `--max-sessions` to change the per-server limit of four.
-- Workers stay alive until destroyed or disconnected. Timeout, cancellation or process loss discards that session's unsaved state. Check any partial output files before retrying. No command is replayed automatically.
-- The default preview shows about 40,000 characters from the start and end, counting each CRLF as one newline. Adjust `--max-chars` or set `--log-dir` to keep full, timestamped logs. Each call uses separate temporary files. If a file is locked, cleanup is attempted again when the session ends.
-- Both execution tools return the same preview in `content[0].text` and `structuredContent.output`, including Stata error messages. Clients that prefer structured results can also read `session_id`, `duration_ms`, `truncated` and, when logging is enabled, `output_file`. Your own Stata logs and saved files follow your script.
+- Cancelling a request leaves the job running while the server stays connected. A client disconnect, process exit or `destroy` loses unsaved session state. Save important data. No command is replayed automatically.
+- `stop` keeps the session open. Interrupts can take time and do not undo changes already made. Check `stata_status` before submitting new code. The next run replaces the previous result and includes a short excerpt if the previous result was unread.
+- The default preview shows about 40,000 characters from the start and end, counting each CRLF as one newline. Adjust `--max-chars` or set `--log-dir` to keep timestamped logs of the captured output. Temporary files are cleaned up on session exit. Your own Stata logs and saved files follow your script.
+- Read the preview in `content[0].text`. Text-only execution and status results also include `structuredContent.output`, `session_id`, `duration_ms` and `state` (`running`, `finished`, `failed` or `stopped`), plus `truncated` and `output_file` when applicable. Responses with images omit `structuredContent` so clients can display the images.
 - Run only trusted code. Stata runs as your OS user and can modify files or launch external programs. Different sessions can still write to the same files. Returned results go to your MCP client and may be sent to its model provider.
 
 Using the same interpreter, update with `python -m pip install --upgrade git+https://github.com/dyich/stata-mcp.git`. To uninstall, remove the client entry and run `python -m pip uninstall stata-mcp`.
