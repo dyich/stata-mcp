@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from stata_mcp import server
+from stata_mcp import server, sessions
 from stata_mcp.engine import ALREADY_READ, Engine, Output
 from stata_mcp.sessions import Run, Session, Sessions, _lock, sweep
 
@@ -116,6 +116,18 @@ def test_figures_are_captured_without_a_window(tmp_path, monkeypatch):
         assert not list(tmp_path.iterdir())
     finally:
         matplotlib.use(previous)
+
+
+def test_sweep_does_not_lock_a_session_during_creation(tmp_path, monkeypatch):
+    scratch = tmp_path / "stata-mcp-starting"
+    scratch.mkdir()
+    claim = Mock()
+    monkeypatch.setattr(sessions, "_claim", claim)
+    # Reproduce the interval between opening the marker and obtaining its lock.
+    with (scratch / "lock").open("xb"):
+        sweep(tmp_path)
+        claim.assert_not_called()
+        assert scratch.exists()
 
 
 def test_sweep_removes_only_abandoned_folders(tmp_path):

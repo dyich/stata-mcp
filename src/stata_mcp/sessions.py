@@ -76,9 +76,11 @@ def sweep(folder=None):
             if not stat.S_ISREG(path.lstat().st_mode):
                 continue
             with path.open("rb") as file:
-                _claim(file)
+                # A new lock is visible before its owner can flock() it. Only
+                # contend for the lock once its owner has published the marker.
                 if file.read(len(MARKER) + 1) != MARKER:
                     continue
+                _claim(file)
             if os.name == "nt":
                 path.unlink()  # Refused while its server holds the file open.
         except OSError:

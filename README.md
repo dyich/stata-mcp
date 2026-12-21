@@ -83,7 +83,7 @@ python: import numpy, pandas; print(numpy.__file__); print(pandas.__file__)
 | `stata_status` | `session_id`, `wait_seconds` | Shows recent output or returns the last completed result, including any images. |
 | `stata_session` | `action`, `session_id` | `list` shows sessions. `stop` requests an interrupt. `destroy` closes the session and discards unsaved state. |
 
-**Long jobs in 0.4.0.** Both execution tools accept `working_dir`, `session_id` (default `default`) and `timeout` (1–86,400 seconds, default 50 including startup). The timeout now controls how long to wait for a reply. When a call returns `running`, the job continues. Call `stata_status` with the same session ID instead of submitting the code again. Its `wait_seconds` argument (0–1,800, default 0) lets you wait for completion. Keep each wait below your client's tool timeout.
+**Long jobs since 0.4.0.** Both execution tools accept `working_dir`, `session_id` (default `default`) and `timeout` (1–86,400 seconds, default 50 including startup). The timeout now controls how long to wait for a reply. When a call returns `running`, the job continues. Call `stata_status` with the same session ID instead of submitting the code again. Its `wait_seconds` argument (0–1,800, default 0) lets you wait for completion. Keep each wait below your client's tool timeout.
 
 Session names can contain up to 128 characters, including Chinese and spaces. Blank names and control characters are rejected.
 

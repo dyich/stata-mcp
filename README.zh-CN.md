@@ -85,7 +85,7 @@ python: import numpy, pandas; print(numpy.__file__); print(pandas.__file__)
 
 前两个工具还支持 `working_dir`、`session_id` 和 `timeout`。推荐提供绝对路径。相对文件名从指定的 `working_dir` 解析，省略时从 MCP 启动目录解析。Stata 目录切换会延续到该会话的下次调用。路径可以带中文和空格，不能含双引号、换行、美元符号或反引号。Windows 的反斜杠路径分隔符可以正常使用，Linux 和 macOS 上的文件名不能包含反斜杠。
 
-## 0.4.0 的长任务和中断
+## 长任务和中断（从 0.4.0 起）
 
 `timeout` 现在控制一次调用等待回复的时间，默认 50 秒，包含首次加载，可设为 1 至 86,400 秒。返回 `running` 后任务继续执行。用同一个 `session_id` 调用 `stata_status` 查看结果，避免重复提交。`wait_seconds` 默认为 0，可设为 0 至 1,800 秒。建议每次等待都短于客户端自身的超时限制。
 
