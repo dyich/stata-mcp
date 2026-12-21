@@ -474,11 +474,15 @@ async def test_live_stata(tmp_path):
         text = await c.call(run, selection='browse x if x > 1\nbr\ndisplay "went on " r(min)')
         assert "2 rows selected" in text and "went on" in text
 
-        text = await c.call(run, selection="forvalues i = 1/99 {\nsleep 300\n}", timeout=1)
-        assert "Still running" in text
-        for code in ("", "python:\nimport time\nwhile True:\n    time.sleep(0.01)\nend"):
-            if code:
-                await c.call(run, selection=code, timeout=1)
+        loop = "import time\nfor _ in range(3000):\n    time.sleep(0.01)\n"
+        script_py = tmp_path / "slow script.py"
+        script_py.write_text(loop, encoding="utf-8")
+        for code in (
+            "forvalues i = 1/99 {\nsleep 300\n}",
+            f"python:\n{loop}end",
+            f'python script "{script_py.as_posix()}"',
+        ):
+            assert "Still running" in await c.call(run, selection=code, timeout=1)
             stopped = await c.call("stata_session", action="stop", session_id="default")
             assert "still in memory" in stopped
             assert "rows 3" in await c.call(run, selection='display "rows " _N')

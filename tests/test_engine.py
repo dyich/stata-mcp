@@ -169,6 +169,34 @@ def test_never_work_in_the_windows_folder(tmp_path, monkeypatch):
     server.leave_system_folder()
 
 
+@pytest.mark.parametrize("filename,interrupt", [
+    ("<stdin>", True),
+    ("<string>", True),
+    ("pystata_jobs/slow.py", True),
+    ("pystata/core/stout.py", False),
+])
+def test_stop_checks_only_frames_above_engine_run(tmp_path, monkeypatch, filename, interrupt):
+    config = fake()
+    config.stlib.StataSO_SetBreak = Mock()
+    stata = SimpleNamespace(__file__=str(tmp_path / "pystata" / "stata.py"))
+    engine = Engine(config, stata, tmp_path, None, 256)
+    engine.running = True
+
+    def frame(path, back=None):
+        return SimpleNamespace(f_code=SimpleNamespace(co_filename=str(path)), f_back=back)
+
+    # The worker itself can be launched from <string>. Ignore that outer frame.
+    run = SimpleNamespace(f_code=Engine.run.__code__, f_back=frame("<string>"))
+    caller = frame(filename if filename.startswith("<") else tmp_path / filename, run)
+    top = frame(Engine.stop.__code__.co_filename, caller)
+    monkeypatch.setattr("sys._current_frames", lambda: {engine.thread: top})
+    inject = Mock()
+    monkeypatch.setattr("ctypes.pythonapi.PyThreadState_SetAsyncExc", inject)
+    engine.stop()
+    assert inject.called == interrupt
+    assert config.stlib.StataSO_SetBreak.called != interrupt
+
+
 @pytest.mark.asyncio
 async def test_stop_during_startup_skips_the_command():
     sessions = Sessions(None)

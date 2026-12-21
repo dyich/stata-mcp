@@ -293,17 +293,24 @@ class Engine:
         """Interrupt the command and keep the data. Called from another thread."""
         if not self.running:
             return
-        # Only inject an interrupt inside a Stata python: block. A frame outside
-        # PyStata can also belong to our own logging or output handling.
+        # Inline Python uses <stdin> or <string>, but python script has a real
+        # filename. Exclude PyStata and our own output handling in either case.
+        pystata = Path(self.stata.__file__).parent
+        package = Path(__file__).parent
         frame = sys._current_frames().get(self.thread)
+        user_code = False
         while frame and frame.f_code is not Engine.run.__code__:
-            if frame.f_code.co_filename in {"<stdin>", "<string>"}:
-                ctypes.pythonapi.PyThreadState_SetAsyncExc(
-                    ctypes.c_ulong(self.thread), ctypes.py_object(KeyboardInterrupt)
-                )
-                return
+            filename = Path(os.path.normpath(frame.f_code.co_filename))
+            if not filename.is_relative_to(pystata) and not filename.is_relative_to(package):
+                user_code = True
             frame = frame.f_back
-        self.config.stlib.StataSO_SetBreak()
+        # The process launcher below Engine.run may itself have a <string> frame.
+        if frame and user_code:
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                ctypes.c_ulong(self.thread), ctypes.py_object(KeyboardInterrupt)
+            )
+        else:
+            self.config.stlib.StataSO_SetBreak()
 
 
 def worker(pipe, root, edition, scratch, logs, limit):
