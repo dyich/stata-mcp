@@ -160,6 +160,23 @@ async def test_imports_follow_do_file_and_children_get_standard_backend(
         assert result == f"local module {backend or 'Agg'}"
 
 
+async def test_first_plot_reads_do_file_directory_settings(install, tmp_path, monkeypatch):
+    monkeypatch.delenv("MPLBACKEND", raising=False)
+    monkeypatch.delenv("MATPLOTLIBRC", raising=False)
+    script = tmp_path / "draw.do"
+    script.write_text("draw", encoding="utf-8")
+    (tmp_path / "matplotlibrc").write_text("lines.linewidth: 7.25\n", encoding="utf-8")
+    async with simulation(install) as client:
+        assert await client.call("stata_run_selection", selection="matplotlib loaded") == "False"
+        pytest.importorskip("matplotlib")
+        result = await client.rpc("tools/call", {
+            "name": "stata_run_file", "arguments": {"file_path": str(script)},
+        })
+        text, image = result["content"]
+        assert text["text"] == "7.25 Agg"
+        assert image["mimeType"] == "image/png"
+
+
 async def wait_for_exit(pid):
     for _ in range(100):
         try:
@@ -507,6 +524,25 @@ async def test_live_stata(tmp_path):
             stopped = await c.call("stata_session", action="stop", session_id="default")
             assert "still in memory" in stopped
             assert "rows 3" in await c.call(run, selection='display "rows " _N')
+        if os.name == "nt":
+            # The command inside the program is hidden, uses a macro and
+            # produces more text than a status preview. Bound the helper's life.
+            helper = tmp_path / "blocked.py"
+            helper.write_text(
+                'import time\nprint("x" * 9000, flush=True)\ntime.sleep(15)\n',
+                encoding="utf-8",
+            )
+            await c.call(run, selection=(
+                "program define mcpwait\n"
+                f'local helper "{helper.as_posix()}"\n'
+                f'shell "{Path(sys.executable).as_posix()}" "`helper\'"\n'
+                "end"
+            ))
+            assert "Still running" in await c.call(run, selection="mcpwait", timeout=1)
+            async with asyncio.timeout(6):
+                stopped = await c.call("stata_session", action="stop", session_id="default")
+            assert "still in memory" in stopped
+            await c.call(run, selection="assert _N == 3\nassert x == _n")
         # Far more than PyStata's own buffer holds.
         flood = "quietly forvalues i = 1/200000 {\nnoisily display `i'\n}\ndisplay \"last\""
         text = await c.call(run, selection=flood)

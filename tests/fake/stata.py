@@ -43,6 +43,14 @@ def run(command, *, echo, inline):
         from stata import local_value
 
         result = f"{local_setting} {local_value} {os.environ['MPLBACKEND']}"
+    elif code == "matplotlib loaded":
+        result = str("matplotlib" in sys.modules)
+    elif code == "draw":
+        import matplotlib.pyplot as plt
+
+        line, = plt.plot([1, 2])
+        result = f"{line.get_linewidth()} {os.environ['MPLBACKEND']}"
+        plt.show()
     elif code == "slow":
         (config.root / "busy").write_text(str(os.getpid()), encoding="ascii")
         for i in range(600):

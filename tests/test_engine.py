@@ -118,10 +118,31 @@ def test_prompt_release_is_optional_and_only_after_stop(tmp_path):
     queue.assert_called_once_with(b"BREAK")
 
 
-def test_shell_command_requires_current_echo():
-    assert collect(['. shell "my program"\n>  arg\n'], 256).shell_command() == '"my program" arg'
-    assert collect([". shell old\n. sleep 500\n"], 256).shell_command() is None
-    assert collect([". ! echo hello\n"], 256).shell_command() == "echo hello"
+@pytest.mark.parametrize("label", ["", "Enter name: "])
+def test_program_input_prompt_without_request_echo(label):
+    output = collect(["log\n" * 2000, f". askname\n{label}. "], 20000)
+    assert not output.prompting()
+    output.last_write -= 1
+    output.read()  # Polling an empty buffer does not reset the timer.
+    assert output.prompting()
+    output._add("answer\n")
+    assert not output.prompting()
+
+
+def test_python_shell_guard_is_scoped_to_current_run(tmp_path, monkeypatch):
+    worker = Engine(fake(), SimpleNamespace(run=Mock()), tmp_path, None, 256)
+    monkeypatch.setattr(worker, "images", lambda: ([], ""))
+    worker.running = True
+    worker.observe_spawn("subprocess.Popen", ("python.exe", "python task.py", None, None))
+    assert not worker.python_shell
+    worker.observe_spawn("subprocess.Popen", ("CMD.EXE", 'cmd /c "wait"', None, None))
+    assert worker.python_shell
+    kill = Mock()
+    monkeypatch.setattr(engine, "_end_shell", kill)
+    worker.release()
+    kill.assert_not_called()
+    worker.run({"code": "display 1", "cwd": None})
+    assert not worker.python_shell
 
 
 def test_stop_limits_shell_termination_to_one_matching_run(monkeypatch):
@@ -138,20 +159,26 @@ def test_stop_limits_shell_termination_to_one_matching_run(monkeypatch):
     previous = process(1, "wait", started=5)
     detached = process(2, "wait")
     other = process(3, "other")
+    other.name.return_value = "python.exe"
     current = process(4, "wait")
     child = process(5, "child")
     current.children.return_value = [child]
-    peer = process(6, "wait")
+    peer = process(6, "different")
     candidates = [previous, detached, other, current, peer]
     parent = Mock()
     parent.children.return_value = candidates
     monkeypatch.setattr(engine, "psutil", psutil, raising=False)
     monkeypatch.setattr(psutil, "Process", lambda: parent)
     monkeypatch.setattr(engine, "_launched", {detached.pid})
-    engine._end_shell("wait", 10)
+    assert not engine._end_shell(10)
     assert not any(proc.kill.called for proc in candidates)
+    peer.name.side_effect = psutil.AccessDenied(peer.pid)
+    assert not engine._end_shell(10)
     candidates.remove(peer)
-    engine._end_shell("wait", 10)
+    current.cmdline.return_value = ["cmd.exe", "/k", "wait"]
+    assert not engine._end_shell(10)
+    current.cmdline.return_value = ["cmd.exe", "/C", "set /p answer=expanded"]
+    assert engine._end_shell(10)
     current.kill.assert_called_once()
     child.kill.assert_called_once()
     for proc in (previous, detached, other, peer):

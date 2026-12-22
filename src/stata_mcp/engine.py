@@ -29,6 +29,8 @@ MAX_IMAGES = 10
 IMAGE_WIDTH = 1000
 RECENT_CHARS = 4000
 POLL_SECONDS = 0.05
+# A program may print a prompt without echoing its _request() line.
+PROMPT_SETTLE = 0.3
 # After a break, look this many times, one second apart, for what Stata waits on.
 RELEASE_TRIES = 5
 # PyStata raises this when the error text has already been read from its buffer.
@@ -48,6 +50,18 @@ def _watch_parent(parent, scratch):
     os._exit(0)
 
 
+class _PlotBackend:
+    """Select our backend just before pyplot loads, after matplotlib reads its rc file."""
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "matplotlib.pyplot":
+            sys.meta_path.remove(self)
+            mpl = sys.modules["matplotlib"]
+            if mpl.rcParams["backend"].lower() == "agg":
+                mpl.use("module://stata_mcp.figures")
+        return None  # Leave loading to the normal import machinery.
+
+
 def _load(root, edition, scratch):
     for name in ("STATATMP", "TMP", "TEMP", "TMPDIR"):
         os.environ[name] = str(scratch)
@@ -63,10 +77,7 @@ def _load(root, edition, scratch):
     # copies of os.environ usable by child processes.
     if "MPLBACKEND" not in os.environ:
         os.environ["MPLBACKEND"] = "Agg"
-        with suppress(ImportError):
-            import matplotlib
-
-            matplotlib.use("module://stata_mcp.figures")
+        sys.meta_path.insert(0, _PlotBackend())
     # Not utilities/pystata itself. Its config.py and stata.py would hide the user's.
     sys.path.insert(0, str(utilities))
     from pystata import config
@@ -112,34 +123,34 @@ def launch():
         Macro.setLocal("problem", getattr(exc, "strerror", None) or str(exc))
 
 
-def _end_shell(command, since):
-    """Only stop an unambiguous direct cmd /c matching Stata's echoed shell command."""
-    def normalized(text):
-        # Windows may strip the outer quotes when reading cmd's argument list.
-        return " ".join(text.replace('"', "").split())
-
+def _end_shell(since):
+    """Stop a single direct shell from this run. Never infer its identity from output."""
     matches = []
     for child in psutil.Process().children():
-        with suppress(psutil.Error):
+        try:
             if (
                 child.pid in _launched
                 or child.create_time() < since
                 or child.name().lower() != "cmd.exe"
             ):
                 continue
-            args = child.cmdline()
-            if len(args) >= 3 and args[1].lower() == "/c" and (
-                normalized(" ".join(args[2:])) == normalized(command)
-            ):
-                matches.append(child)
-    if len(matches) == 1:
-        shell = matches[0]
+            matches.append(child)
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.Error:
+            return False  # Cannot establish uniqueness.
+    if len(matches) != 1:
+        return False
+    shell = matches[0]
+    args = shell.cmdline()
+    if len(args) < 3 or args[1].lower() != "/c":
+        return False
+    children = shell.children(recursive=True)
+    shell.kill()  # Stop the shell before it can advance to its next command.
+    for child in children:
         with suppress(psutil.Error):
-            children = shell.children(recursive=True)
-            shell.kill()  # Stop the shell before it can advance to its next command.
-            for child in children:
-                with suppress(psutil.Error):
-                    child.kill()
+            child.kill()
+    return True
 
 
 class Output:
@@ -161,6 +172,7 @@ class Output:
     def start(self, log=None):
         with self.lock:
             self.head, self.tail, self.size, self.carry = "", "", 0, ""
+            self.last_write = time.monotonic()
             self.log = log
 
     def write(self, text):
@@ -184,6 +196,8 @@ class Output:
         text = (self.carry + text).replace("\r\n", "\n")
         self.carry = "\r" if text.endswith("\r") else ""
         text = text.removesuffix("\r")
+        if text:
+            self.last_write = time.monotonic()
         if self.log:
             self.log.write(text)
         self.size += len(text)
@@ -211,20 +225,17 @@ class Output:
             return "[earlier output omitted]\n" + (tail.partition("\n")[2] or tail)
 
     def prompting(self):
-        """A trailing period alone may be ordinary output. Look for a prompt too."""
-        text = self.recent()
-        if not text.endswith(". "):
-            return False
-        if text.endswith("\n-> . "):
-            return True
-        command = text[:-2].rsplit("\n. ", 1)[-1].replace("\n> ", "").split("\n", 1)[0]
-        return bool(re.search(r"\b_request\s*\(", command))
-
-    def shell_command(self):
-        line = self.recent().rsplit("\n. ", 1)[-1].removeprefix(". ")
-        line = line.replace("\n> ", "").split("\n", 1)[0]
-        match = re.fullmatch(r"(?:shell\s+|!\s*)(.+)", line)
-        return match[1] if match else None
+        """Require a stable unfinished prompt when Stata hides the command."""
+        with self.lock:
+            text = self.recent()
+            if not text.endswith(". "):
+                return False
+            if text.endswith("\n-> . "):
+                return True
+            command = text[:-2].rsplit("\n. ", 1)[-1].replace("\n> ", "").split("\n", 1)[0]
+            if re.search(r"\b_request\s*\(", command):
+                return True
+            return time.monotonic() - self.last_write >= PROMPT_SETTLE
 
 
 class Engine:
@@ -234,12 +245,20 @@ class Engine:
         self.thread = threading.get_ident()
         self.running = False
         self.release_at = None
+        self.python_shell = False
         # Last in the search path, so a real command of the same name wins.
         self.quietly(f"adopath + {_quoted(Path(__file__).parent / 'ado')}")
         self.output.discard()
 
     def quietly(self, command):
         return self.config.stlib.StataSO_Execute(self.config.get_encode_str(command), False)
+
+    def observe_spawn(self, event, args):
+        # On Windows Popen(shell=True) supplies the shell executable explicitly.
+        # Do not guess whether a remaining cmd.exe belongs to Python or to Stata.
+        if event == "subprocess.Popen" and self.running and args[0]:
+            if os.path.basename(os.fsdecode(args[0])).lower() in {"cmd", "cmd.exe"}:
+                self.python_shell = True
 
     def run(self, job):
         source = self.scratch / f"{uuid4().hex}.do"
@@ -249,6 +268,7 @@ class Engine:
             log = (self.logs / name).open("x", encoding="utf-8", newline="\n")
         self.output.start(log)
         self.release_at = None
+        self.python_shell = False
         _launched.clear()
         self.quietly("quietly _gr_list on")  # Notes graphs drawn from here on.
         done = threading.Event()
@@ -420,6 +440,12 @@ class Engine:
 
     def release(self):
         """Nobody can type in this session, so end the wait for input or a program."""
+        if os.name == "nt" and self.running and not self.python_shell:
+            with suppress(psutil.Error):
+                if _end_shell(self.started):
+                    # One stop request must never end a subsequent shell.
+                    self.release_at = None
+                    return True
         if self.output.prompting():
             # Optional, undocumented export. A queued answer can outlive its
             # command, so send at most one BREAK per distinct prompt.
@@ -427,10 +453,6 @@ class Engine:
             if answer:
                 answer(b"BREAK")
                 return True
-        elif os.name == "nt":
-            if command := self.output.shell_command():
-                with suppress(psutil.Error):
-                    _end_shell(command, self.started)
         return False
 
 
@@ -451,6 +473,8 @@ def worker(pipe, root, edition, scratch, logs, limit):
 
     try:
         engine = Engine(*_load(root, edition, scratch), scratch, logs, limit)
+        if os.name == "nt":
+            sys.addaudithook(engine.observe_spawn)
     except Exception as exc:
         send({"fatal": True, "error": True, "text": f"Stata startup failed: {exc}"})
         return
