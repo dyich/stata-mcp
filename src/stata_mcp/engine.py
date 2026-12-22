@@ -6,20 +6,31 @@ import json
 import multiprocessing
 import os
 import queue
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 from contextlib import suppress
 from datetime import datetime
 from multiprocessing.connection import wait
 from pathlib import Path
 from uuid import uuid4
 
+if os.name == "nt":
+    import psutil
+
+# One worker runs one command at a time. Exclude even batch files started by winexec.
+_launched = set()
+
 MAX_IMAGES = 10
 IMAGE_WIDTH = 1000
 RECENT_CHARS = 4000
 POLL_SECONDS = 0.05
+# After a break, look this many times, one second apart, for what Stata waits on.
+RELEASE_TRIES = 5
 # PyStata raises this when the error text has already been read from its buffer.
 ALREADY_READ = "failed to execute the specified command"
 
@@ -41,8 +52,6 @@ def _load(root, edition, scratch):
     for name in ("STATATMP", "TMP", "TEMP", "TMPDIR"):
         os.environ[name] = str(scratch)
     tempfile.tempdir = str(scratch)
-    # plt.show() returns the figure to the client. No window and no file.
-    os.environ.setdefault("MPLBACKEND", "module://stata_mcp.figures")
     utilities = root / "utilities"
     if not (utilities / "pystata" / "config.py").is_file():
         raise FileNotFoundError(
@@ -50,7 +59,16 @@ def _load(root, edition, scratch):
             "to the Stata installation directory containing utilities/pystata."
         )
     os.environ["SYSDIR_STATA"] = str(root)
-    sys.path[:0] = [str(utilities), str(utilities / "pystata")]
+    # Other Python interpreters may not have our backend. Keep even explicit
+    # copies of os.environ usable by child processes.
+    if "MPLBACKEND" not in os.environ:
+        os.environ["MPLBACKEND"] = "Agg"
+        with suppress(ImportError):
+            import matplotlib
+
+            matplotlib.use("module://stata_mcp.figures")
+    # Not utilities/pystata itself. Its config.py and stata.py would hide the user's.
+    sys.path.insert(0, str(utilities))
     from pystata import config
 
     config.init(edition, splash=False)
@@ -72,6 +90,56 @@ def _quoted(path):
     if any(ch in value for ch in ('"', "\r", "\n", "$", chr(96), "\\")):
         raise ValueError(f"Unsupported quote, newline, backslash or macro character in path: {path}")
     return f'"{value}"'
+
+
+def launch():
+    """Start the program in winexec.ado's arguments and do not wait for it."""
+    from sfi import Macro
+
+    command = Macro.getLocal("0").strip()
+    try:
+        try:
+            proc = subprocess.Popen(command, creationflags=subprocess.CREATE_NEW_CONSOLE)
+        except OSError as exc:
+            # Retain support for opening a single existing document by association.
+            path = Path(command.removeprefix('"').removesuffix('"'))
+            if getattr(exc, "winerror", None) != 193 or not path.is_file():
+                raise
+            os.startfile(path.resolve())
+        else:
+            _launched.add(proc.pid)
+    except (OSError, ValueError) as exc:
+        Macro.setLocal("problem", getattr(exc, "strerror", None) or str(exc))
+
+
+def _end_shell(command, since):
+    """Only stop an unambiguous direct cmd /c matching Stata's echoed shell command."""
+    def normalized(text):
+        # Windows may strip the outer quotes when reading cmd's argument list.
+        return " ".join(text.replace('"', "").split())
+
+    matches = []
+    for child in psutil.Process().children():
+        with suppress(psutil.Error):
+            if (
+                child.pid in _launched
+                or child.create_time() < since
+                or child.name().lower() != "cmd.exe"
+            ):
+                continue
+            args = child.cmdline()
+            if len(args) >= 3 and args[1].lower() == "/c" and (
+                normalized(" ".join(args[2:])) == normalized(command)
+            ):
+                matches.append(child)
+    if len(matches) == 1:
+        shell = matches[0]
+        with suppress(psutil.Error):
+            children = shell.children(recursive=True)
+            shell.kill()  # Stop the shell before it can advance to its next command.
+            for child in children:
+                with suppress(psutil.Error):
+                    child.kill()
 
 
 class Output:
@@ -142,6 +210,22 @@ class Output:
             tail = text[-RECENT_CHARS:]
             return "[earlier output omitted]\n" + (tail.partition("\n")[2] or tail)
 
+    def prompting(self):
+        """A trailing period alone may be ordinary output. Look for a prompt too."""
+        text = self.recent()
+        if not text.endswith(". "):
+            return False
+        if text.endswith("\n-> . "):
+            return True
+        command = text[:-2].rsplit("\n. ", 1)[-1].replace("\n> ", "").split("\n", 1)[0]
+        return bool(re.search(r"\b_request\s*\(", command))
+
+    def shell_command(self):
+        line = self.recent().rsplit("\n. ", 1)[-1].removeprefix(". ")
+        line = line.replace("\n> ", "").split("\n", 1)[0]
+        match = re.fullmatch(r"(?:shell\s+|!\s*)(.+)", line)
+        return match[1] if match else None
+
 
 class Engine:
     def __init__(self, config, stata, scratch, logs, limit):
@@ -149,6 +233,7 @@ class Engine:
         self.output = Output(config, limit)
         self.thread = threading.get_ident()
         self.running = False
+        self.release_at = None
         # Last in the search path, so a real command of the same name wins.
         self.quietly(f"adopath + {_quoted(Path(__file__).parent / 'ado')}")
         self.output.discard()
@@ -163,12 +248,23 @@ class Engine:
             name = f"{datetime.now():%Y%m%d_%H%M%S_%f}_{source.stem}.log"
             log = (self.logs / name).open("x", encoding="utf-8", newline="\n")
         self.output.start(log)
+        self.release_at = None
+        _launched.clear()
         self.quietly("quietly _gr_list on")  # Notes graphs drawn from here on.
         done = threading.Event()
 
         def follow():
+            attempts, answered = 0, None
             while not done.wait(POLL_SECONDS):
                 self.output.read()
+                if (
+                    self.running and self.release_at is not None
+                    and time.monotonic() >= self.release_at and attempts < RELEASE_TRIES
+                ):
+                    attempts += 1
+                    self.release_at = time.monotonic() + 1
+                    if answered != self.output.size and self.release():
+                        answered = self.output.size
 
         follower = threading.Thread(target=follow, daemon=True)
         follower.start()
@@ -183,12 +279,19 @@ class Engine:
                 code = job["code"].replace("\r\n", "\n").replace("\r", "\n")
                 source.write_text(code + "\n", encoding="utf-8", newline="\n")
                 command = "include " + _quoted(source)
+            # The empty entry follows Stata's cd, even inside a do-file. Keep
+            # the launch directory off the server and worker startup paths.
+            sys.path.insert(0, "")
+            self.started = time.time()
             self.running = True
             self.stata.run(command, echo=False, inline=False)
         except (Exception, KeyboardInterrupt) as exc:
             error = str(exc) or type(exc).__name__
         finally:
-            self.running = False
+            if self.running:
+                self.running = False
+                with suppress(ValueError):
+                    sys.path.remove("")
             done.set()
             follower.join()
             # A transient Windows file lock must not turn success into a retry.
@@ -311,6 +414,24 @@ class Engine:
             )
         else:
             self.config.stlib.StataSO_SetBreak()
+            # Keep the control thread responsive. Only the current run's
+            # output follower can release a wait after the break.
+            self.release_at = time.monotonic() + 1
+
+    def release(self):
+        """Nobody can type in this session, so end the wait for input or a program."""
+        if self.output.prompting():
+            # Optional, undocumented export. A queued answer can outlive its
+            # command, so send at most one BREAK per distinct prompt.
+            answer = getattr(self.config.stlib, "StataSO_QueueInteractiveCommand", None)
+            if answer:
+                answer(b"BREAK")
+                return True
+        elif os.name == "nt":
+            if command := self.output.shell_command():
+                with suppress(psutil.Error):
+                    _end_shell(command, self.started)
+        return False
 
 
 def worker(pipe, root, edition, scratch, logs, limit):
@@ -353,7 +474,7 @@ def worker(pipe, root, edition, scratch, logs, limit):
             try:
                 if message["do"] == "stop":
                     engine.stop()
-                reply = {"text": engine.output.recent()}
+                reply = {"text": engine.output.recent(), "prompting": engine.output.prompting()}
             except Exception as exc:
                 reply = {"text": f"{type(exc).__name__}: {exc}"}
             send({"id": message["id"], **reply})

@@ -38,6 +38,11 @@ def run(command, *, echo, inline):
     elif code == "python":
         import jsonschema
         result = "\n".join((sys.executable, sys.prefix, jsonschema.__file__))
+    elif code == "local modules":
+        from config import local_setting
+        from stata import local_value
+
+        result = f"{local_setting} {local_value} {os.environ['MPLBACKEND']}"
     elif code == "slow":
         (config.root / "busy").write_text(str(os.getpid()), encoding="ascii")
         for i in range(600):

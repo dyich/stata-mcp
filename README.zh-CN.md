@@ -95,6 +95,8 @@ python: import numpy, pandas; print(numpy.__file__); print(pandas.__file__)
 
 取消单次请求后，只要客户端仍与服务保持连接，任务就会继续。要停止计算，用 `stata_session` 的 `stop`。某些计算需要等一段时间才能中断。已经执行的数据修改和文件写入不会回滚。可用 `stata_status` 确认最终结果。新任务会替换上次结果，如果上次结果还没读过，新回复会附上那次输出的末尾。
 
+尽量避免 `pause`、`_request()` 和需要键盘输入的程序。如果检测到输入提示，`stata_status` 会提醒你。在支持相应接口的 Stata 版本中，`stop` 会尝试解除等待。Windows 下，如果能唯一匹配本次运行中回显的 `shell` 命令，`stop` 可能会终止该命令和它的子进程，这些程序未保存的工作可能丢失。无法确认时请先查看运行状态，再决定是否销毁会话。
+
 ## 会话、日志和图形
 
 - 默认会话名是 `default`，最长 128 个字符，支持中文和空格，不能全为空白或包含控制字符。同一个服务进程内，指定相同会话名可以继续使用内存里的数据和全局宏。不同客户端各自启动进程，即使会话名相同，也不会共享内存。会话间仍能读写同一磁盘文件。
@@ -102,8 +104,9 @@ python: import numpy, pandas; print(numpy.__file__); print(pandas.__file__)
 - 客户端断开连接、进程退出或执行 `destroy` 会丢失未保存的会话状态。请及时保存重要数据。程序不会自动重跑。
 - 长输出默认保留首尾约 40,000 个字符，Windows 换行计为一个字符。可用 `--max-chars` 调整。配置 `--log-dir` 可把捕获到的输出写入带时间戳的日志。会话结束时会清理临时目录。程序不会主动关闭你的 Stata 日志。
 - 执行和查询结果的正文位于 `content[0].text`。纯文本结果还提供 `structuredContent.output`、`session_id`、`duration_ms` 和 `state`（`running`、`finished`、`failed` 或 `stopped`），适用时另有 `truncated` 和 `output_file`。带图片的结果省略 `structuredContent`，避免部分客户端隐藏图片。
-- Stata 作图后直接返回 PNG。一次画多张图时，给每张指定不同的 `name()`，否则未命名的图会互相覆盖。默认的 Matplotlib 后端会在 `plt.show()` 或代码结束时收集图片并关闭图窗，已有的 `MPLBACKEND` 设置优先。每次最多返回 10 张图。想另存文件时，使用 `graph export "fit.png", replace` 或 `plt.savefig(...)`。
-- 如果环境中没有原命令，`browse` 和 `edit` 会把选中的前 10 行发给客户端，无法交互编辑。`winexec` 的备用实现通过系统命令行启动外部程序。客户端从 Windows 系统目录启动时，服务会切换到“文档”或用户主目录。
+- 执行代码时，Python 优先在 Stata 当前工作目录查找模块。默认情况下，do 文件可以直接导入同目录的 `config.py`、`stata.py` 等文件。请只在可信目录中运行。已导入的模块仍会保留在 Python 缓存里。
+- Stata 作图后直接返回 PNG，一次画多张图时请分别指定 `name()`。当前进程默认在 `plt.show()` 或代码结束时收集 Matplotlib 图片，每次最多返回 10 张。另行启动的 Python 子进程默认使用 `Agg`，请在子进程中用 `plt.savefig(...)` 保存图片。已有的 `MPLBACKEND` 设置优先。想另存 Stata 图片时，使用 `graph export "fit.png", replace`。
+- 如果环境中没有原命令，`browse` 和 `edit` 会把选中的前 10 行发给客户端，无法交互编辑。Windows 下的备用 `winexec` 直接启动程序并立即返回，带空格的路径要加引号。单独传入一个已有文档时可通过系统关联打开。管道等命令行语法请用 `shell`，其他平台仍通过后台 shell 启动。客户端从 Windows 系统目录启动时，服务会切换到“文档”或用户主目录。
 
 只运行可信代码。Stata 使用本机账户权限，可以读写文件和执行外部命令。MCP 输出会交给客户端，客户端可能将结果发给模型服务商。处理敏感数据时请控制输出范围。
 

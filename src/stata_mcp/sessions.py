@@ -23,6 +23,10 @@ RUN_WAIT = 50
 STOP_WAIT = 10
 TAIL_CHARS = 2000
 FOLLOW = "Follow it with stata_status. Do not run the code again."
+PROMPTING = (
+    "Stata seems to be waiting for typed input, for example at pause or _request(). "
+    "Nobody can type here. Stop the command with stata_session and remove that line."
+)
 
 
 def command(args):
@@ -278,7 +282,8 @@ class Sessions:
         if run.active:
             return (
                 f"Session {name} has not stopped yet. It may be inside one long "
-                "calculation. Check stata_status, or destroy the session and lose its data."
+                "calculation or waiting for another program. Check stata_status, "
+                "or destroy the session and lose its data."
             )
         reply = await self.result(name, session, run)
         if reply["error"]:
@@ -345,14 +350,17 @@ class Sessions:
     async def report(self, name, session, run):
         if not run.active:
             return await self.result(name, session, run)
-        recent = ""
+        recent, prompting = "", False
         if session.ready.done():
             with suppress(EOFError, OSError, TimeoutError):
                 async with asyncio.timeout(5):
-                    recent = (await session.ask("peek"))["text"].strip()
+                    reply = await session.ask("peek")
+                    recent, prompting = reply["text"].strip(), reply.get("prompting")
         if not run.active:
             return await self.result(name, session, run)
         text = f"Still running after {run.seconds:.0f}s. This is not an error. {FOLLOW}"
+        if prompting:
+            text = f"Still running after {run.seconds:.0f}s. {PROMPTING}"
         if recent:
             text += f"\n\nLatest output:\n{recent}"
         return {"text": text, "error": False, "details": {"state": "running"}, "run": run}

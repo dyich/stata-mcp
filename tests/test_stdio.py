@@ -126,6 +126,8 @@ def install(tmp_path):
     root = tmp_path / "模拟 Stata"
     package = root / "utilities" / "pystata"
     copytree(Path(__file__).parent / "fake", package)
+    # Stata exposes sfi separately from its pystata package.
+    (package / "sfi.py").rename(package.parent / "sfi.py")
     (package / "__init__.py").touch()
     return root
 
@@ -140,6 +142,22 @@ async def test_worker_shares_selected_python_and_packages(install):
     async with simulation(install) as client:
         paths = await client.call("stata_run_selection", selection="python")
         assert paths.splitlines() == [sys.executable, sys.prefix, jsonschema.__file__]
+
+
+@pytest.mark.parametrize("backend", [None, "svg"])
+async def test_imports_follow_do_file_and_children_get_standard_backend(
+    install, tmp_path, monkeypatch, backend
+):
+    monkeypatch.delenv("MPLBACKEND", raising=False)
+    if backend:
+        monkeypatch.setenv("MPLBACKEND", backend)
+    script = tmp_path / "job.do"
+    script.write_text("local modules", encoding="utf-8")
+    (tmp_path / "config.py").write_text("local_setting = 'local'", encoding="utf-8")
+    (tmp_path / "stata.py").write_text("local_value = 'module'", encoding="utf-8")
+    async with simulation(install) as client:
+        result = await client.call("stata_run_file", file_path=str(script))
+        assert result == f"local module {backend or 'Agg'}"
 
 
 async def wait_for_exit(pid):
@@ -351,8 +369,11 @@ async def test_long_run_reports_progress_and_keeps_its_result(install):
 async def test_unread_result_is_passed_on(install):
     async with simulation(install) as c:
         run = "stata_run_selection"
-        await c.call(run, selection="brief", timeout=1)
-        await asyncio.sleep(1.5)
+        assert "Still running" in await c.call(run, selection="brief", timeout=1)
+        # Worker startup varies. Listing sessions leaves the first result unread.
+        async with asyncio.timeout(20):
+            while json.loads(await c.call("stata_session"))["default"] == "busy":
+                await asyncio.sleep(0.1)
         text = await c.call(run, selection="store next")
         assert "earlier run finished" in text and "second half" in text
         assert text.endswith("[This run:]\nnext")

@@ -59,6 +59,8 @@ The live test creates a fresh process, three synthetic observations and a tempor
 - The worker boundary isolates Stata memory. It does not sandbox access to your computer. Never grant untrusted users access to this command.
 - Unnamed graphs overwrite each other in Stata. Use `name()` for distinct plots. Use explicit export to retain a file. Client history may retain images and text after the worker deletes its temporary files.
 - Interrupts are best effort. A native computation may need to return before the worker can respond. The preview and optional log depend on what PyStata's finite output buffer delivers.
+- After a native break the output thread checks for a blocked prompt up to five times, one second apart. The optional, undocumented `StataSO_QueueInteractiveCommand` export lets a worker send one `BREAK` per observed prompt. A second prompt at `pause` may need a second answer. Builds without the export retain normal break handling.
+- On Windows, the worker uses `psutil` to look for a single direct `cmd.exe /c` matching the latest echoed shell command and started during this run. It excludes processes launched by the bundled `winexec`. Missing echoes, macro expansion or ambiguous matches may prevent interruption. A successful match can terminate the shell and its descendants.
 - Closed sessions cannot be resumed. Save important work on disk. Abrupt OS shutdown may leave temporary files behind.
 - Windows and Linux get protocol coverage in CI. Other systems and individual Stata releases need local verification.
 

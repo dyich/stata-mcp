@@ -54,6 +54,7 @@ TOOLS = {
             "Graphs are returned as images, so export one only when the user wants a file. "
             "Stata overwrites unnamed graphs. Add name() to get several from one call. "
             "Long code returns progress. Then use stata_status and do not run it again. "
+            "Nobody can type here, so avoid pause, _request() and programs that ask for input. "
             "Omit working_dir to keep Stata's current folder.",
             {"selection": {"type": "string", "minLength": 1}, **RUN},
             ["selection"],
@@ -62,14 +63,16 @@ TOOLS = {
             "stata_run_file",
             "Run an existing .do file unchanged. Defaults to its parent directory. "
             "Resolve a relative file_path against working_dir or the server launch directory. "
-            "Long files return progress. Then use stata_status and do not run it again.",
+            "Avoid interactive prompts. Long files return progress. "
+            "Then use stata_status and do not run it again.",
             {"file_path": {"type": "string", "minLength": 1}, **RUN},
             ["file_path"],
         ),
         tool(
             "stata_session",
             "List this client's sessions, or stop or destroy one by session_id. "
-            "Stop interrupts the active command and keeps the data. "
+            "Stop requests an interrupt and keeps session data. On Windows this may "
+            "terminate the current shell command and its children. "
             "Destroy discards unsaved state. Only destroy when the user agrees.",
             {"action": {"type": "string", "enum": ["list", "stop", "destroy"], "default": "list"},
              "session_id": SESSION},

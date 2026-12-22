@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from stata_mcp import server, sessions
+from stata_mcp import engine, server, sessions
 from stata_mcp.engine import ALREADY_READ, Engine, Output
 from stata_mcp.sessions import Run, Session, Sessions, _lock, sweep
 
@@ -89,6 +90,100 @@ def test_long_output_keeps_its_ends_and_little_memory():
     assert collect(["x" * 600, "y" * 400], 1000).text() == ("x" * 600 + "y" * 400, False)
     recent = collect([f"line {i}\n" for i in range(5000)], 40000).recent()
     assert recent.startswith("[earlier output omitted]\nline ") and len(recent) < 4100
+
+
+@pytest.mark.parametrize("tail,waiting", [
+    ('. display "name" _request(answer)\nname. ', True),
+    ('\n. di _request(answer)\n. ', True),
+    ('. pause message\npause: message\n-> . ', True),
+    ('\n. di "Nearly done. "\nNearly done. ', False),
+    ('\n. di _request(answer)\n. yes\n. sleep 5000\n. ', False),
+    ('\n. di _request(answer)\n. yes\n', False),
+])
+def test_input_prompt_needs_more_than_a_period(tail, waiting):
+    output = collect(["old\n" * 80, tail[:-1], tail[-1:]], 256)
+    assert output.prompting() is waiting
+
+
+def test_prompt_release_is_optional_and_only_after_stop(tmp_path):
+    native = fake()
+    worker = Engine(native, SimpleNamespace(), tmp_path, None, 256)
+    native.chunks.append("pause: waiting\n-> . ")
+    worker.output.read()
+    assert not worker.release()  # Older Stata without the optional export.
+    queue = native.stlib.StataSO_QueueInteractiveCommand = Mock()
+    assert worker.output.prompting()
+    queue.assert_not_called()
+    assert worker.release()
+    queue.assert_called_once_with(b"BREAK")
+
+
+def test_shell_command_requires_current_echo():
+    assert collect(['. shell "my program"\n>  arg\n'], 256).shell_command() == '"my program" arg'
+    assert collect([". shell old\n. sleep 500\n"], 256).shell_command() is None
+    assert collect([". ! echo hello\n"], 256).shell_command() == "echo hello"
+
+
+def test_stop_limits_shell_termination_to_one_matching_run(monkeypatch):
+    import psutil
+
+    def process(pid, cmd, started=20):
+        child = Mock(pid=pid)
+        child.name.return_value = "cmd.exe"
+        child.create_time.return_value = started
+        child.cmdline.return_value = ["cmd.exe", "/c", cmd]
+        child.children.return_value = []
+        return child
+
+    previous = process(1, "wait", started=5)
+    detached = process(2, "wait")
+    other = process(3, "other")
+    current = process(4, "wait")
+    child = process(5, "child")
+    current.children.return_value = [child]
+    peer = process(6, "wait")
+    candidates = [previous, detached, other, current, peer]
+    parent = Mock()
+    parent.children.return_value = candidates
+    monkeypatch.setattr(engine, "psutil", psutil, raising=False)
+    monkeypatch.setattr(psutil, "Process", lambda: parent)
+    monkeypatch.setattr(engine, "_launched", {detached.pid})
+    engine._end_shell("wait", 10)
+    assert not any(proc.kill.called for proc in candidates)
+    candidates.remove(peer)
+    engine._end_shell("wait", 10)
+    current.kill.assert_called_once()
+    child.kill.assert_called_once()
+    for proc in (previous, detached, other, peer):
+        proc.kill.assert_not_called()
+
+
+def test_winexec_uses_arguments_without_shell_and_preserves_documents(tmp_path, monkeypatch):
+    macro = Mock()
+    monkeypatch.setitem(sys.modules, "sfi", SimpleNamespace(Macro=macro))
+    monkeypatch.setattr(engine.subprocess, "CREATE_NEW_CONSOLE", 16, raising=False)
+    launch = Mock(return_value=SimpleNamespace(pid=42))
+    monkeypatch.setattr(engine.subprocess, "Popen", launch)
+    monkeypatch.setattr(engine, "_launched", set())
+    startfile = Mock()
+    monkeypatch.setattr(os, "startfile", startfile, raising=False)
+    command = '"example app.exe" "测试 & 1"'
+    macro.getLocal.return_value = command
+    engine.launch()
+    launch.assert_called_once_with(command, creationflags=16)
+    assert engine._launched == {42}
+    doc = tmp_path / "report 1.pdf"
+    doc.touch()
+    macro.getLocal.return_value = f'"{doc}"'
+    failure = OSError()
+    failure.winerror = 193
+    launch.side_effect = failure
+    engine.launch()
+    startfile.assert_called_once_with(doc)
+    macro.setLocal.assert_not_called()
+    launch.side_effect = FileNotFoundError("missing")
+    engine.launch()
+    macro.setLocal.assert_called_once_with("problem", "missing")
 
 
 def test_figures_are_captured_without_a_window(tmp_path, monkeypatch):
